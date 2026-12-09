@@ -10,6 +10,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #include <fcitx-utils/capabilityflags.h>
 #include <fcitx-utils/key.h>
@@ -44,6 +45,43 @@ std::filesystem::path userDataDirectory() {
 }
 
 std::string copyQuery(const char *value) { return value ? value : ""; }
+
+void parseCandidatePage(const char *json, size_t &pageIndex, bool &hasNext) {
+    if (!json) {
+        return;
+    }
+    const std::string_view view(json);
+    const size_t marker = view.rfind("\"CandidatePage\"");
+    if (marker == std::string_view::npos) {
+        return;
+    }
+    const size_t open = view.find('{', marker);
+    const size_t close = open == std::string_view::npos ? std::string_view::npos
+                                                        : view.find('}', open);
+    if (open == std::string_view::npos || close == std::string_view::npos) {
+        return;
+    }
+    const std::string_view body = view.substr(open, close - open + 1);
+    if (const size_t idx = body.find("\"index\":"); idx != std::string_view::npos) {
+        size_t pos = idx + 8;
+        while (pos < body.size() && body[pos] == ' ') {
+            ++pos;
+        }
+        size_t value = 0;
+        bool parsed = false;
+        while (pos < body.size() && body[pos] >= '0' && body[pos] <= '9') {
+            value = value * 10 + static_cast<size_t>(body[pos] - '0');
+            parsed = true;
+            ++pos;
+        }
+        if (parsed) {
+            pageIndex = value;
+        }
+    }
+    if (const size_t next = body.find("\"has_next\":"); next != std::string_view::npos) {
+        hasNext = body.find("true", next) != std::string_view::npos;
+    }
+}
 
 } // namespace
 
@@ -179,16 +217,56 @@ public:
     bool pageCandidates(bool previous) {
         auto list = ic_->inputPanel().candidateList();
         auto *pageable = list ? list->toPageable() : nullptr;
-        if (!pageable || (previous ? !pageable->hasPrev() : !pageable->hasNext())) {
-            return false;
+        if (pageable && (previous ? pageable->hasPrev() : pageable->hasNext())) {
+            previous ? pageable->prev() : pageable->next();
+            ic_->updateUserInterface(UserInterfaceComponent::InputPanel);
+            return true;
         }
-        previous ? pageable->prev() : pageable->next();
-        ic_->updateUserInterface(UserInterfaceComponent::InputPanel);
-        return true;
+        if (composing_ && (previous ? nativePage_ > 0 : nativeHasNext_)) {
+            return command(previous ? 6U : 7U);
+        }
+        return false;
     }
 
     bool pinyin() const { return pinyin_; }
     bool capsLock() const { return capsLock_; }
+    bool chinesePunctuation() const { return chinesePunctuation_; }
+    void togglePunctuation() { chinesePunctuation_ = !chinesePunctuation_; }
+    void setLastWasDigit(bool value) { lastWasDigit_ = value; }
+    bool shiftTapCandidate() const { return shiftTapCandidate_; }
+    void setShiftTapCandidate(bool value) { shiftTapCandidate_ = value; }
+    const char *mapChinesePunctuation(char ascii) {
+        if (!chinesePunctuation_) return nullptr;
+        if (lastWasDigit_ && (ascii == '.' || ascii == ':')) return nullptr;
+        if (ascii == '"') {
+            doubleQuoteOpen_ = !doubleQuoteOpen_;
+            return doubleQuoteOpen_ ? "“" : "”";
+        }
+        if (ascii == '\'') {
+            singleQuoteOpen_ = !singleQuoteOpen_;
+            return singleQuoteOpen_ ? "‘" : "’";
+        }
+        switch (ascii) {
+        case ',': return "，";
+        case '.': return "。";
+        case '?': return "？";
+        case '!': return "！";
+        case ':': return "：";
+        case ';': return "；";
+        case '(': return "（";
+        case ')': return "）";
+        case '<': return "《";
+        case '>': return "》";
+        case '[': return "【";
+        case ']': return "】";
+        case '\\': return "、";
+        case '^': return "……";
+        case '_': return "——";
+        case '~': return "～";
+        case '$': return "￥";
+        default: return nullptr;
+        }
+    }
     bool setCapsLock(bool value) {
         if (capsLock_ == value) return false;
         capsLock_ = value;
@@ -217,25 +295,32 @@ private:
                                              program.empty() ? nullptr : program.c_str());
     }
 
+    void renderPreedit(InputPanel &panel) {
+        if (!composing_ || preedit_.empty()) {
+            return;
+        }
+        Text preedit(preedit_, TextFormatFlag::HighLight);
+        preedit.setCursor(preedit_.size());
+        if (ic_->capabilityFlags().test(CapabilityFlag::Preedit)) {
+            panel.setClientPreedit(preedit);
+        } else {
+            panel.setPreedit(preedit);
+        }
+    }
+
     bool applyActions() {
         auto &panel = ic_->inputPanel();
         panel.reset();
+        bool compositionUpdated = false;
         for (size_t actionIndex = 0;
              actionIndex < ime_runtime_action_count(handle_); ++actionIndex) {
             switch (ime_runtime_action_kind(handle_, actionIndex)) {
             case 1: {
-                auto text = copyQuery(
+                preedit_ = copyQuery(
                     ime_runtime_action_text(handle_, actionIndex));
-                composing_ = !text.empty();
-                if (composing_) {
-                    Text preedit(text, TextFormatFlag::HighLight);
-                    preedit.setCursor(text.size());
-                    if (ic_->capabilityFlags().test(CapabilityFlag::Preedit)) {
-                        panel.setClientPreedit(preedit);
-                    } else {
-                        panel.setPreedit(preedit);
-                    }
-                }
+                composing_ = !preedit_.empty();
+                compositionUpdated = true;
+                renderPreedit(panel);
                 break;
             }
             case 2: {
@@ -267,14 +352,29 @@ private:
                     ic_->commitString(text);
                 }
                 composing_ = false;
+                preedit_.clear();
+                nativePage_ = 0;
+                nativeHasNext_ = false;
+                compositionUpdated = true;
                 break;
             }
             case 4:
                 composing_ = false;
+                preedit_.clear();
+                nativePage_ = 0;
+                nativeHasNext_ = false;
+                compositionUpdated = true;
+                break;
+            case 6:
+                parseCandidatePage(ime_runtime_last_actions_json(handle_),
+                                   nativePage_, nativeHasNext_);
                 break;
             default:
                 break;
             }
+        }
+        if (!compositionUpdated && composing_) {
+            renderPreedit(panel);
         }
         ic_->updatePreedit();
         ic_->updateUserInterface(UserInterfaceComponent::InputPanel);
@@ -285,8 +385,16 @@ private:
     DesktopClient panel_;
     ImeHandle *handle_ = nullptr;
     bool composing_ = false;
+    std::string preedit_;
+    size_t nativePage_ = 0;
+    bool nativeHasNext_ = false;
     bool pinyin_ = true;
     bool capsLock_ = false;
+    bool chinesePunctuation_ = true;
+    bool doubleQuoteOpen_ = false;
+    bool singleQuoteOpen_ = false;
+    bool lastWasDigit_ = false;
+    bool shiftTapCandidate_ = false;
     std::string pinyinEngine_ = "pinyin.reference";
     unsigned scope_ = 0;
 };
@@ -373,12 +481,40 @@ void ZhimoEngine::keyEvent(const InputMethodEntry & /*entry*/,
         modeAction_->update(event.inputContext());
         event.inputContext()->updateUserInterface(UserInterfaceComponent::StatusArea);
     }
+    const bool isShiftKey = raw.sym() == FcitxKey_Shift_L || raw.sym() == FcitxKey_Shift_R;
+    const bool hasBlockedMod = raw.states().testAny(KeyState::Ctrl) ||
+                               raw.states().testAny(KeyState::Alt) ||
+                               raw.states().testAny(KeyState::Super) ||
+                               raw.states().testAny(KeyState::Hyper) ||
+                               raw.states().testAny(KeyState::Meta);
+    if (isShiftKey && !event.isRelease() && !hasBlockedMod) {
+        state->setShiftTapCandidate(true);
+        return;
+    }
+    if (isShiftKey && event.isRelease()) {
+        const bool shouldToggle = state->shiftTapCandidate();
+        state->setShiftTapCandidate(false);
+        if (shouldToggle && !hasBlockedMod && state->toggleMode()) {
+            modeAction_->update(event.inputContext());
+            event.inputContext()->updateUserInterface(UserInterfaceComponent::StatusArea);
+            event.filterAndAccept();
+        }
+        return;
+    }
+    if (!event.isRelease()) {
+        state->setShiftTapCandidate(false);
+    }
     if (event.isRelease()) {
         return;
     }
     auto key = event.key();
     if (!state->acceptsInput()) {
         state->closePanel();
+        return;
+    }
+    if (key.check(FcitxKey_period, KeyState::Ctrl)) {
+        state->togglePunctuation();
+        event.filterAndAccept();
         return;
     }
     if (key.check(FcitxKey_h, KeyStates(KeyState::Ctrl) | KeyState::Shift) ||
@@ -421,17 +557,16 @@ void ZhimoEngine::keyEvent(const InputMethodEntry & /*entry*/,
     }
     if (state->composing() &&
         (key.check(FcitxKey_Up) || key.check(FcitxKey_Down))) {
-        if (state->moveCandidate(key.check(FcitxKey_Up))) {
-            event.filterAndAccept();
-            return;
-        }
+        (void)state->moveCandidate(key.check(FcitxKey_Up));
+        event.filterAndAccept();
+        return;
     }
     if (state->composing() &&
-        (key.check(FcitxKey_Page_Up) || key.check(FcitxKey_Page_Down))) {
-        if (state->pageCandidates(key.check(FcitxKey_Page_Up))) {
-            event.filterAndAccept();
-            return;
-        }
+        (key.check(FcitxKey_Page_Up) || key.check(FcitxKey_Page_Down) ||
+         key.check(FcitxKey_minus) || key.check(FcitxKey_equal))) {
+        (void)state->pageCandidates(key.check(FcitxKey_Page_Up) || key.check(FcitxKey_minus));
+        event.filterAndAccept();
+        return;
     }
     if (key.check(FcitxKey_BackSpace) && state->composing()) {
         state->command(0);
@@ -462,11 +597,22 @@ void ZhimoEngine::keyEvent(const InputMethodEntry & /*entry*/,
           (symbol >= FcitxKey_A && symbol <= FcitxKey_Z) || symbol == FcitxKey_apostrophe)) {
         auto list = event.inputContext()->inputPanel().candidateList();
         if (!list || !state->selectVisibleCandidate(list->cursorIndex())) state->command(2);
+        const bool digit = unicode >= '0' && unicode <= '9';
+        if (unicode < 0x80) {
+            if (const char *mapped = state->mapChinesePunctuation(static_cast<char>(unicode))) {
+                state->setLastWasDigit(false);
+                event.inputContext()->commitString(mapped);
+                event.filterAndAccept();
+                return;
+            }
+        }
+        state->setLastWasDigit(digit);
         return; // Forward literal character after the committed word.
     }
     if (((symbol >= FcitxKey_a && symbol <= FcitxKey_z) ||
          (symbol >= FcitxKey_A && symbol <= FcitxKey_Z) ||
-         symbol == FcitxKey_apostrophe)) {
+         (symbol == FcitxKey_apostrophe && (state->composing() || !state->chinesePunctuation())))) {
+        state->setLastWasDigit(false);
         char character = static_cast<char>(symbol);
         if (state->pinyin()) {
             character = static_cast<char>(std::tolower(
@@ -475,6 +621,17 @@ void ZhimoEngine::keyEvent(const InputMethodEntry & /*entry*/,
         if (state->feed(std::string(1, character))) {
             event.filterAndAccept();
         }
+        return;
+    }
+    if (!state->composing() && unicode >= 0x20 && unicode < 0x7f) {
+        const bool digit = unicode >= '0' && unicode <= '9';
+        if (const char *mapped = state->mapChinesePunctuation(static_cast<char>(unicode))) {
+            state->setLastWasDigit(false);
+            event.inputContext()->commitString(mapped);
+            event.filterAndAccept();
+            return;
+        }
+        state->setLastWasDigit(digit);
     }
 }
 

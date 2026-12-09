@@ -13,6 +13,22 @@ enum class KeyboardPage {
     HANDWRITING,
 }
 
+enum class ShiftState {
+    LOWER,
+    ONCE,
+    LOCKED;
+
+    val isUppercase: Boolean get() = this != LOWER
+
+    fun onTap(): ShiftState = when (this) {
+        LOWER -> ONCE
+        ONCE -> LOCKED
+        LOCKED -> LOWER
+    }
+
+    fun afterLetter(): ShiftState = if (this == ONCE) LOWER else this
+}
+
 enum class OneHandMode(val storedValue: String) {
     CENTER("center"),
     LEFT("left"),
@@ -77,24 +93,24 @@ object KeyboardUiModel {
     val chineseSymbolPages = listOf(
         listOf(
             listOf("，", "。", "？", "！", "：", "；"),
-            listOf("“", "”", "‘", "’", "（", "）"),
-            listOf("《", "》", "【", "】", "…", "—"),
+            listOf("“”", "‘’", "（）", "《》", "【】", "、"),
+            listOf("“", "”", "（", "）", "…", "—"),
         ),
         listOf(
-            listOf("、", "·", "～", "￥", "％", "＃"),
-            listOf("〈", "〉", "「", "」", "『", "』"),
-            listOf("〔", "〕", "［", "］", "｛", "｝"),
+            listOf("·", "～", "￥", "％", "＃", "《"),
+            listOf("》", "〈", "〉", "「", "」", "『"),
+            listOf("』", "〔", "〕", "［", "］", "｛｝"),
         ),
     )
 
     val englishSymbolPages = listOf(
         listOf(
             listOf("~", "!", "@", "#", "\$", "%"),
-            listOf("^", "&", "*", "(", ")", "_"),
+            listOf("^", "&", "*", "()", "[]", "{}"),
             listOf("+", "-", "=", "/", "\\", ":", ";"),
         ),
         listOf(
-            listOf("[", "]", "{", "}", "<", ">"),
+            listOf("(", ")", "[", "]", "<", ">"),
             listOf("`", "|", "\"", "'", "?", "."),
             listOf("€", "£", "¥", "¢", "©", "®", "™"),
         ),
@@ -116,7 +132,21 @@ object KeyboardUiModel {
         'b' to ";", 'n' to "!", 'm' to "?",
     )
 
-    fun longPressValue(character: Char): String? = longPressValues[character.lowercaseChar()]
+    private val chineseLongPressValues = mapOf(
+        'q' to "1", 'w' to "2", 'e' to "3", 'r' to "4", 't' to "5",
+        'y' to "6", 'u' to "7", 'i' to "8", 'o' to "9", 'p' to "0",
+        'a' to "@", 's' to "#", 'd' to "￥", 'f' to "%", 'g' to "、",
+        'h' to "—", 'j' to "+", 'k' to "（", 'l' to "）",
+        'z' to "《", 'x' to "“", 'c' to "”", 'v' to "：",
+        'b' to "；", 'n' to "！", 'm' to "？",
+    )
+
+    private val pairedSymbols = setOf("“”", "‘’", "（）", "《》", "【】", "｛｝", "()", "[]", "{}")
+
+    fun isPairedSymbol(value: String): Boolean = value in pairedSymbols
+
+    fun longPressValue(character: Char, chinese: Boolean = false): String? =
+        (if (chinese) chineseLongPressValues else longPressValues)[character.lowercaseChar()]
 
     fun keyHeightDp(orientation: Int, size: KeyboardSize, fontScale: Float): Int {
         // Keys use 3dp vertical margins in the renderer, so a 54dp row preserves a

@@ -132,6 +132,69 @@ class KeyboardTests(unittest.TestCase):
         self.assertTrue(obj.pinyin)
         self.assertFalse(any(name == 'engine' for name, _ in events))
 
+    def test_candidate_click_uses_current_page_offset(self):
+        obj, events = self.fixture(composing=True, cursor=10)
+        ZhimoEngine.do_candidate_clicked(obj, 1, 1, 0)
+        self.assertEqual(events, [('select', 10)])
+
+    def test_native_pagination_fallback_when_local_table_hits_boundary(self):
+        obj, events = self.fixture(composing=True, cursor=0)
+        obj.native_page = 1
+        obj.native_has_next = True
+        obj.lookup_table = SimpleNamespace(
+            get_page_size=lambda: 9,
+            get_cursor_pos=lambda: 0,
+            page_up=lambda: False,
+            page_down=lambda: False,
+        )
+        ZhimoEngine.do_page_down(obj)
+        ZhimoEngine.do_page_up(obj)
+        self.assertEqual(events, [('command', 7), ('command', 6)])
+
+    def test_chinese_punctuation_ctrl_period_quotes_and_smart_decimal(self):
+        obj, events = self.fixture(composing=False)
+        committed = []
+        obj.chinese_punctuation = True
+        obj.double_quote_open = False
+        obj.single_quote_open = False
+        obj.last_was_digit = False
+        obj.commit_text = lambda text: committed.append(text.get_text())
+        obj.toggle_punctuation = lambda: ZhimoEngine.toggle_punctuation(obj)
+        self.assertTrue(self.key(obj, ord(',')))
+        self.assertTrue(self.key(obj, ord('.')))
+        self.assertTrue(self.key(obj, ord('"')))
+        self.assertTrue(self.key(obj, ord('"')))
+        # Digit followed by period keeps half-width decimal point (3.14).
+        self.assertFalse(self.key(obj, ord('3')))
+        self.assertFalse(self.key(obj, ord('.')))
+        # Ctrl+. toggles Chinese punctuation off.
+        self.assertTrue(self.key(obj, IBus.KEY_period, IBus.ModifierType.CONTROL_MASK))
+        self.assertFalse(obj.chinese_punctuation)
+        self.assertFalse(self.key(obj, ord(',')))
+        self.assertEqual(committed, ['，', '。', '“', '”'])
+
+    def test_minus_equal_paging_and_shift_tap_toggle(self):
+        obj, events = self.fixture(composing=True)
+        obj.do_page_up = lambda: events.append(('page_up', None))
+        obj.do_page_down = lambda: events.append(('page_down', None))
+        obj.do_cursor_up = lambda: None
+        obj.do_cursor_down = lambda: None
+        self.assertTrue(self.key(obj, IBus.KEY_minus))
+        self.assertTrue(self.key(obj, IBus.KEY_equal))
+        self.assertEqual(events, [('page_up', None), ('page_down', None)])
+        # Solo Shift press+release toggles mode; Shift+A must not toggle.
+        obj.shift_tap_toggle = True
+        obj.shift_tap_candidate = False
+        obj.composing = False
+        self.assertFalse(self.key(obj, IBus.KEY_Shift_L))
+        self.assertTrue(self.key(obj, IBus.KEY_Shift_L, IBus.ModifierType.RELEASE_MASK))
+        self.assertIn(('toggle', None), events)
+        events.clear()
+        self.assertFalse(self.key(obj, IBus.KEY_Shift_L))
+        self.assertFalse(self.key(obj, IBus.KEY_A, IBus.ModifierType.SHIFT_MASK))
+        self.assertFalse(self.key(obj, IBus.KEY_Shift_L, IBus.ModifierType.RELEASE_MASK))
+        self.assertNotIn(('toggle', None), events)
+
 
 if __name__ == '__main__':
     unittest.main()

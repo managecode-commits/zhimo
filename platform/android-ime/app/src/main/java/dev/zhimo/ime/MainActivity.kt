@@ -109,6 +109,30 @@ class MainActivity : Activity() {
                 textSize = 14f
             })
             addView(Button(this@MainActivity).apply {
+                var scheme = preferences.getInt("shuangpin_scheme", 0).coerceIn(0, 3)
+                fun schemeLabel(): String = when (scheme) {
+                    1 -> "小鹤双拼"
+                    2 -> "自然码双拼"
+                    3 -> "微软双拼"
+                    else -> "全拼"
+                }
+                text = "拼音方案：${schemeLabel()}"
+                setOnClickListener {
+                    scheme = (scheme + 1) % 4
+                    preferences.edit().putInt("shuangpin_scheme", scheme).apply()
+                    text = "拼音方案：${schemeLabel()}"
+                }
+            })
+            addView(Switch(this@MainActivity).apply {
+                text = "常用模糊音（z/zh、c/ch、s/sh、n/l、前后鼻音）"
+                isChecked = preferences.getInt("fuzzy_pinyin_flags", 0) != 0
+                setOnCheckedChangeListener { _, enabled ->
+                    // Enable common fuzzy pairs: Z/ZH, C/CH, S/SH, L/N, AN/ANG, EN/ENG, IN/ING, IAN/IANG, UAN/UANG.
+                    val flags = if (enabled) 0x7CF else 0
+                    preferences.edit().putInt("fuzzy_pinyin_flags", flags).apply()
+                }
+            })
+            addView(Button(this@MainActivity).apply {
                 var mode = OneHandMode.fromStored(preferences.getString("one_hand_mode", null))
                 fun modeLabel(): String = when (mode) {
                     OneHandMode.CENTER -> "居中"

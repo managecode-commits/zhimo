@@ -14,9 +14,17 @@ use ime_core::{
 use ime_data::{LearningModel, LearningRecord};
 
 mod abbreviation;
+mod fuzzy;
+mod quick_phrases;
 mod sentence;
+mod shuangpin;
+
+pub use fuzzy::FuzzyConfig;
+pub use quick_phrases::QuickPhrases;
+pub use shuangpin::ShuangpinScheme;
 
 const CANDIDATE_PAGE_SIZE: usize = 100;
+pub(crate) const REFERENCE_PRIORITY_BONUS: i32 = 10_000_000;
 
 #[derive(Default)]
 struct CandidateMenu {
@@ -52,6 +60,9 @@ pub struct PinyinEngine {
     menus: Mutex<HashMap<SessionId, CandidateMenu>>,
     undo_learning: Mutex<HashMap<SessionId, Vec<(String, String)>>>,
     learning_notice: Mutex<Option<String>>,
+    shuangpin: Mutex<ShuangpinScheme>,
+    fuzzy: Mutex<FuzzyConfig>,
+    quick_phrases: Mutex<QuickPhrases>,
 }
 
 #[derive(Default)]
@@ -115,7 +126,38 @@ impl PinyinEngine {
             menus: Mutex::new(HashMap::new()),
             undo_learning: Mutex::new(HashMap::new()),
             learning_notice: Mutex::new(None),
+            shuangpin: Mutex::new(ShuangpinScheme::Quanpin),
+            fuzzy: Mutex::new(FuzzyConfig::default()),
+            quick_phrases: Mutex::new(QuickPhrases::new()),
         }
+    }
+
+    pub fn set_shuangpin_scheme(&self, scheme: ShuangpinScheme) {
+        *self
+            .shuangpin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = scheme;
+    }
+
+    pub fn set_fuzzy_config(&self, config: FuzzyConfig) {
+        *self
+            .fuzzy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
+    }
+
+    pub fn load_quick_phrases(&self, path: &std::path::Path) {
+        self.quick_phrases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .load_tsv(path);
+    }
+
+    pub fn add_quick_phrase(&self, trigger: &str, text: &str) {
+        self.quick_phrases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .add(trigger, text);
     }
 
     #[must_use]
@@ -183,9 +225,41 @@ impl PinyinEngine {
         self.lookup_reading(input, None)
     }
 
+    fn lookup_reading(&self, input: &str, selected: Option<&str>) -> Vec<Candidate> {
+        let scheme = *self
+            .shuangpin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if scheme != ShuangpinScheme::Quanpin && normalized_t9_input(input).is_none() {
+            let decoded = shuangpin::decode_input(scheme, input, valid_syllables());
+            if !decoded.is_empty() {
+                let mut merged = Vec::new();
+                let mut seen_ids = HashSet::new();
+                for expanded in decoded {
+                    for candidate in self.lookup_reading_single(&expanded, selected) {
+                        if seen_ids.insert(candidate.id.clone()) {
+                            merged.push(candidate);
+                        }
+                    }
+                }
+                let quick = self
+                    .quick_phrases
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .lookup(&normalized_pinyin(input));
+                if !quick.is_empty() {
+                    let pos = merged.len().min(1);
+                    merged.splice(pos..pos, quick);
+                }
+                return merged;
+            }
+        }
+        self.lookup_reading_single(input, selected)
+    }
+
     // Keep the ordered ranking stages together; regression tests cover their precedence.
     #[allow(clippy::too_many_lines)]
-    fn lookup_reading(&self, input: &str, selected: Option<&str>) -> Vec<Candidate> {
+    fn lookup_reading_single(&self, input: &str, selected: Option<&str>) -> Vec<Candidate> {
         let Some(lookup) = LookupInput::new(input) else {
             return Vec::new();
         };
@@ -257,11 +331,13 @@ impl PinyinEngine {
         }
         for record in learning.iter_records() {
             if record.effective_weight() <= 0
+                || record.key.value.is_empty()
+                || record.key.value.chars().any(char::is_control)
                 || !record
                     .key
                     .value
                     .chars()
-                    .all(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch))
+                    .any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch) || ch.is_ascii_alphanumeric())
             {
                 continue;
             }
@@ -300,6 +376,33 @@ impl PinyinEngine {
                     existing.1 = existing.1.max(record.effective_weight());
                 })
                 .or_insert((exact, record.effective_weight(), candidate));
+        }
+        let fuzzy_cfg = *self
+            .fuzzy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !fuzzy_cfg.is_empty() && normalized_t9_input(input).is_none() {
+            for variant in fuzzy::expand_input(fuzzy_cfg, input, valid_syllables()) {
+                if let Some(fuzzy_lookup) = LookupInput::new(&variant) {
+                    let slice = fuzzy_lookup.entries();
+                    let exact_count = slice.partition_point(|e| fuzzy_lookup.exact(e));
+                    for entry in &slice[..exact_count] {
+                        let candidate = Candidate {
+                            id: CandidateId(format!("pinyin:{}", entry.text)),
+                            display_text: entry.text.clone(),
+                            commit_text: entry.text.clone(),
+                            language: Some("zh-CN".to_owned()),
+                            source: "pinyin.reference.fuzzy".to_owned(),
+                            score: f64::from(entry.weight) * 0.5,
+                            annotation: Some(entry.display_pinyin.clone()),
+                            learning_allowed: true,
+                        };
+                        unique_candidates
+                            .entry(entry.text.clone())
+                            .or_insert((1, 0, candidate));
+                    }
+                }
+            }
         }
         let mut candidates = unique_candidates.into_values().collect::<Vec<_>>();
         candidates.sort_by(|left, right| {
@@ -340,6 +443,17 @@ impl PinyinEngine {
         });
         let insertion = if has_exact { result.len().min(5) } else { 0 };
         result.splice(insertion..insertion, sentences);
+        if normalized_t9_input(input).is_none() {
+            let quick = self
+                .quick_phrases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .lookup(&normalized_pinyin(input));
+            if !quick.is_empty() {
+                let pos = result.len().min(1);
+                result.splice(pos..pos, quick);
+            }
+        }
         // A missing phrase must not strand the whole buffer. Offer characters
         // for the leading syllable, carrying the exact raw prefix consumed.
         let normalized = match &lookup {
@@ -351,23 +465,6 @@ impl PinyinEngine {
             let Some(prefix_lookup) = LookupInput::new(prefix) else {
                 continue;
             };
-            let mut entries: Vec<_> = prefix_lookup
-                .entries()
-                .iter()
-                .copied()
-                .filter(|entry| {
-                    prefix_lookup.exact(entry)
-                        && entry.text.chars().count() == 1
-                        && selected.is_none_or(|reading| entry.pinyin == reading)
-                })
-                .collect();
-            entries.sort_by(|a, b| {
-                learning
-                    .score(prefix, &b.text)
-                    .cmp(&learning.score(prefix, &a.text))
-                    .then_with(|| b.weight.cmp(&a.weight))
-                    .then_with(|| a.text.cmp(&b.text))
-            });
             let mut consumed = 0;
             let mut units = 0;
             for (offset, ch) in input.char_indices() {
@@ -382,6 +479,23 @@ impl PinyinEngine {
             if consumed == 0 || input[..consumed].trim_start_matches('\'').contains('\'') {
                 continue;
             }
+            let exact_slice = prefix_lookup.entries();
+            let exact_count = exact_slice.partition_point(|entry| prefix_lookup.exact(entry));
+            let mut entries: Vec<_> = exact_slice[..exact_count]
+                .iter()
+                .copied()
+                .filter(|entry| {
+                    entry.text.chars().count() == 1
+                        && selected.is_none_or(|reading| entry.pinyin == reading)
+                })
+                .collect();
+            entries.sort_by(|a, b| {
+                learning
+                    .score(prefix, &b.text)
+                    .cmp(&learning.score(prefix, &a.text))
+                    .then_with(|| b.weight.cmp(&a.weight))
+                    .then_with(|| a.text.cmp(&b.text))
+            });
             for entry in entries {
                 partial.push(Candidate {
                     id: CandidateId(format!("pinyin-part:{consumed}:{}", entry.text)),
@@ -422,10 +536,11 @@ impl PinyinEngine {
             .strip_prefix("pinyin-part:")
             .and_then(|value| value.split(':').next())
             .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&offset| offset <= input.len() && input.is_char_boundary(offset))
             .unwrap_or(input.len());
         let signature = input[..consumed].to_owned();
         *input = input[consumed..].trim_start_matches('\'').to_owned();
-        if context.effective_learning_allowed() {
+        if context.effective_learning_allowed() && candidate.learning_allowed {
             let mut progress = self.phrases.lock().map_err(lock_error)?;
             let phrase = progress.entry(session.clone()).or_default();
             let phrase_is_continuing = phrase.parts > 0;
@@ -472,7 +587,7 @@ impl PinyinEngine {
                     if phrase_is_continuing {
                         previous.extend(changes.clone());
                     } else {
-                        *previous = changes.clone();
+                        previous.clone_from(&changes);
                     }
                 })
                 .or_insert(changes);
@@ -488,6 +603,25 @@ impl PinyinEngine {
     }
 
     fn composing_actions(&self, session: &SessionId, input: &str) -> ActionBatch {
+        if input.is_empty() {
+            self.menus
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(session);
+            return ActionBatch(vec![
+                Action::UpdateComposition(Composition::default()),
+                Action::ShowCandidates(Vec::new()),
+                Action::CandidatePage {
+                    index: 0,
+                    has_next: false,
+                },
+                Action::ReadingOptions {
+                    readings: Vec::new(),
+                    selected: None,
+                },
+                Action::CloseComposition,
+            ]);
+        }
         let selected = self
             .readings
             .lock()
@@ -582,7 +716,13 @@ impl InputEngine for PinyinEngine {
                 Key::Character(character)
                     if character.is_ascii_alphabetic()
                         || ('2'..='9').contains(&character)
-                        || character == '\'' =>
+                        || character == '\''
+                        || (character == ';'
+                            && *self
+                                .shuangpin
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                == ShuangpinScheme::Microsoft) =>
                 {
                     if character != '\'' || (!input.is_empty() && !input.ends_with('\'')) {
                         input.push(character.to_ascii_lowercase());
@@ -661,19 +801,29 @@ impl InputEngine for PinyinEngine {
                     }
                     return Ok(self.composing_actions(session, input));
                 }
-                let selected = self
-                    .readings
+                let cached = self
+                    .menus
                     .lock()
                     .map_err(lock_error)?
                     .get(session)
+                    .and_then(|menu| menu.values.iter().find(|candidate| candidate.id == *id))
                     .cloned();
-                let candidate = self
-                    .lookup_reading(input, selected.as_deref())
-                    .into_iter()
-                    .find(|candidate| candidate.id == *id)
-                    .ok_or_else(|| EngineError {
-                        message: "candidate is not in the current pinyin menu".to_owned(),
-                    })?;
+                let candidate = if let Some(candidate) = cached {
+                    candidate
+                } else {
+                    let selected = self
+                        .readings
+                        .lock()
+                        .map_err(lock_error)?
+                        .get(session)
+                        .cloned();
+                    self.lookup_reading(input, selected.as_deref())
+                        .into_iter()
+                        .find(|candidate| candidate.id == *id)
+                        .ok_or_else(|| EngineError {
+                            message: "candidate is not in the current pinyin menu".to_owned(),
+                        })?
+                };
                 return self.commit_candidate(session, input, &candidate, context);
             }
             InputEvent::Reset => {
@@ -932,10 +1082,14 @@ fn lexicon() -> &'static [LexiconEntry] {
             (include_str!("../data/common_phrase_lexicon.tsv"), 0),
             (include_str!("../data/geography_lexicon.tsv"), 0),
             (include_str!("../data/curated_phrase_lexicon.tsv"), 0),
-            (include_str!("../data/reference_lexicon.tsv"), 10_000_000),
+            (include_str!("../data/mixed_lexicon.tsv"), 0),
+            (
+                include_str!("../data/reference_lexicon.tsv"),
+                REFERENCE_PRIORITY_BONUS,
+            ),
             // Product name is compiled into every reference-engine build,
             // independent of downloaded dictionaries and user learning.
-            ("zhi mo\t知墨\t10000", 10_000_000),
+            ("zhi mo\t知墨\t10000", REFERENCE_PRIORITY_BONUS),
         ] {
             for line in source
                 .lines()
@@ -964,7 +1118,10 @@ fn lexicon() -> &'static [LexiconEntry] {
                     continue;
                 };
                 let pinyin = normalized_pinyin(display_pinyin);
-                if pinyin.is_empty() {
+                // Match zhimo_pinyin.schema.yaml (erase/^[mn]$/): syllabic m/n
+                // entries otherwise shadow single-letter prefixes like n -> 你/你好.
+                // 嗯 remains available via its normal en/ng reading.
+                if pinyin.is_empty() || pinyin == "n" || pinyin == "m" {
                     continue;
                 }
                 let key = (pinyin.clone(), text.to_owned());
@@ -983,6 +1140,23 @@ fn lexicon() -> &'static [LexiconEntry] {
             }
         }
         entries.into_values().collect()
+    })
+}
+
+fn valid_syllables() -> &'static HashSet<&'static str> {
+    static SYLLABLES: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SYLLABLES.get_or_init(|| {
+        lexicon()
+            .iter()
+            .filter(|entry| {
+                entry.text.chars().count() == 1
+                    && entry
+                        .text
+                        .chars()
+                        .all(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch))
+            })
+            .map(|entry| entry.pinyin.as_str())
+            .collect()
     })
 }
 
@@ -2065,5 +2239,147 @@ mod tests {
             )
             .expect("commit");
         assert_eq!(engine.learning_records()[0].positive_count, 1);
+    }
+
+    #[test]
+    fn backspace_to_empty_closes_composition_and_clears_menu() {
+        let engine = PinyinEngine::new();
+        let session = SessionId("backspace-close".to_owned());
+        let context = InputContext::default();
+        engine.create_session(&session).expect("session");
+        engine
+            .process(
+                &session,
+                &InputEvent::Key(ime_core::KeyEvent::press(Key::Character('n'))),
+                &context,
+            )
+            .expect("feed");
+        let actions = engine
+            .process(
+                &session,
+                &InputEvent::Key(ime_core::KeyEvent::press(Key::Backspace)),
+                &context,
+            )
+            .expect("backspace");
+        assert!(actions.0.contains(&Action::CloseComposition));
+        assert!(actions.0.contains(&Action::ShowCandidates(Vec::new())));
+        assert!(!engine.menus.lock().unwrap().contains_key(&session));
+    }
+
+    #[test]
+    fn cached_menu_selection_commits_candidates_across_pages() {
+        let engine = PinyinEngine::new();
+        let session = SessionId("cached-select".to_owned());
+        let context = InputContext::default();
+        engine.create_session(&session).expect("session");
+        engine
+            .process(&session, &InputEvent::Text("64".to_owned()), &context)
+            .expect("compose");
+        let page2 = engine
+            .process(
+                &session,
+                &InputEvent::Key(ime_core::KeyEvent::press(Key::PageDown)),
+                &context,
+            )
+            .expect("page down");
+        let target = page2
+            .0
+            .iter()
+            .find_map(|action| match action {
+                Action::ShowCandidates(values) => values.first().cloned(),
+                _ => None,
+            })
+            .expect("page 2 candidate");
+        assert!(engine.menus.lock().unwrap().contains_key(&session));
+        let selected = engine
+            .process(&session, &InputEvent::SelectCandidate(target.id), &context)
+            .expect("select cached");
+        assert_eq!(selected.committed_text(), Some(target.commit_text.as_str()));
+        assert!(!engine.menus.lock().unwrap().contains_key(&session));
+    }
+
+    #[test]
+    fn sentence_prefers_real_phrases_and_single_n_does_not_surface_syllabic_ng() {
+        let engine = PinyinEngine::new();
+        assert_eq!(
+            engine.lookup("woshizhongguoren")[0].commit_text,
+            "我是中国人"
+        );
+        assert_eq!(
+            engine.lookup("jintiantianqihenhao")[0].commit_text,
+            "今天天气很好"
+        );
+        assert_ne!(engine.lookup("n")[0].commit_text, "嗯");
+        assert!(engine.lookup("en").iter().any(|c| c.commit_text == "嗯"));
+    }
+
+    #[test]
+    fn mixed_lexicon_and_quick_phrases_are_searchable_without_polluting_learning() {
+        let engine = PinyinEngine::new();
+        assert_eq!(engine.lookup("iphone")[0].commit_text, "iPhone");
+        assert_eq!(engine.lookup("wifi")[0].commit_text, "Wi-Fi");
+        assert!(engine
+            .lookup("bzhan")
+            .iter()
+            .any(|c| c.commit_text == "B站"));
+        assert!(engine.lookup("agu").iter().any(|c| c.commit_text == "A股"));
+        engine.add_quick_phrase("yx", "team@zhimo.dev");
+        assert!(engine
+            .lookup("yx")
+            .iter()
+            .any(|c| c.commit_text == "team@zhimo.dev"));
+        let session = SessionId("quick-date".to_owned());
+        let context = InputContext::default();
+        engine.create_session(&session).unwrap();
+        let batch = engine
+            .process(&session, &InputEvent::Text("riqi".to_owned()), &context)
+            .unwrap();
+        let date_cand = batch
+            .0
+            .iter()
+            .find_map(|a| match a {
+                Action::ShowCandidates(v) => v
+                    .iter()
+                    .find(|c| c.id.0.starts_with("pinyin-quick:date-iso:")),
+                _ => None,
+            })
+            .cloned()
+            .expect("dynamic ISO date candidate");
+        let committed = engine
+            .process(
+                &session,
+                &InputEvent::SelectCandidate(date_cand.id),
+                &context,
+            )
+            .unwrap();
+        assert_eq!(
+            committed.committed_text(),
+            Some(date_cand.commit_text.as_str())
+        );
+        // Dynamic date candidates must not pollute personal learning records.
+        assert!(engine.learning_records().is_empty());
+    }
+
+    #[test]
+    fn shuangpin_and_fuzzy_pinyin_work_when_enabled() {
+        let engine = PinyinEngine::new();
+        engine.set_shuangpin_scheme(ShuangpinScheme::Xiaohe);
+        assert!(engine
+            .lookup("nihc")
+            .iter()
+            .any(|c| c.commit_text == "你好"));
+        assert!(engine
+            .lookup("vsgo")
+            .iter()
+            .any(|c| c.commit_text == "中国"));
+        engine.set_shuangpin_scheme(ShuangpinScheme::Quanpin);
+        engine.set_fuzzy_config(FuzzyConfig::from_bits(
+            FuzzyConfig::Z_ZH | FuzzyConfig::S_SH | FuzzyConfig::IN_ING,
+        ));
+        assert!(engine
+            .lookup("zongguo")
+            .iter()
+            .any(|c| c.commit_text == "中国"));
+        assert!(engine.lookup("si").iter().any(|c| c.commit_text == "是"));
     }
 }

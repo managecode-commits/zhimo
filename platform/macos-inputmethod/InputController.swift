@@ -10,9 +10,15 @@ final class InputController: IMKInputController {
     private var choices: [[String: Any]] = []
     private var page = 0
     private var selectedIndex = 0
+    private var nativePage = 0
+    private var nativeHasNext = false
     private var composing = false
     private var active = false
     private var pinyin = true
+    private var chinesePunctuation = true
+    private var doubleQuoteOpen = false
+    private var singleQuoteOpen = false
+    private var lastWasDigit = false
     private var capsLock = false
     private var generation: UInt64 = 0
     private var hostPID: pid_t = 0
@@ -64,6 +70,9 @@ final class InputController: IMKInputController {
             if event.keyCode == 4 { openPanel(speech: false); return true }
             if event.keyCode == 109 { openPanel(speech: true); return true }
         }
+        if flags.contains(.control) && !flags.contains(.shift) && event.keyCode == 47 {
+            chinesePunctuation.toggle(); return true
+        }
         if flags.contains(.control) { return false }
         if event.keyCode == 49 && flags.contains(.shift) { toggleLanguage(); return true }
         MacInputPanel.dismiss(owner: self)
@@ -78,10 +87,25 @@ final class InputController: IMKInputController {
         if composing, let n = Int(text), (1...9).contains(n), page * 9 + n - 1 < choices.count {
             choose(page * 9 + n - 1); return true
         }
-        if composing && (event.keyCode == 116 || event.keyCode == 121) {
-            page = max(0, min((choices.count - 1) / 9, page + (event.keyCode == 116 ? -1 : 1)))
-            selectedIndex = page * 9
-            candidateWindow.update(); candidateWindow.show(kIMKLocateCandidatesBelowHint); return true
+        if composing && (event.keyCode == 116 || event.keyCode == 121 || event.keyCode == 27 || event.keyCode == 24) {
+            if event.keyCode == 116 || event.keyCode == 27 {
+                if page > 0 {
+                    page -= 1; selectedIndex = page * 9
+                    candidateWindow.update(); candidateWindow.show(kIMKLocateCandidatesBelowHint)
+                } else if nativePage > 0 {
+                    let actions = session.command(6)
+                    if session.lastOperationSucceeded { apply(actions, to: client) }
+                }
+            } else {
+                if (page + 1) * 9 < choices.count {
+                    page += 1; selectedIndex = page * 9
+                    candidateWindow.update(); candidateWindow.show(kIMKLocateCandidatesBelowHint)
+                } else if nativeHasNext {
+                    let actions = session.command(7)
+                    if session.lastOperationSucceeded { apply(actions, to: client) }
+                }
+            }
+            return true
         }
         if composing && !choices.isEmpty && (event.keyCode == 125 || event.keyCode == 126) {
             candidateWindow.interpretKeyEvents([event]); return true
@@ -97,7 +121,34 @@ final class InputController: IMKInputController {
             apply(actions, to: client); return true
         }
         guard !text.isEmpty, text.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { return false }
-        if !composing && !text.unicodeScalars.allSatisfy({ CharacterSet.letters.contains($0) }) { return false }
+        let pinyinInput = text.unicodeScalars.allSatisfy {
+            (65...90).contains($0.value) || (97...122).contains($0.value) || (composing && $0.value == 39)
+        }
+        if composing && !pinyinInput {
+            if !choices.isEmpty {
+                choose(selectedIndex)
+            } else {
+                let actions = session.command(2)
+                if session.lastOperationSucceeded { apply(actions, to: client) }
+            }
+            if let mapped = mapChinesePunctuation(text) {
+                lastWasDigit = false
+                client.insertText(mapped, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+                return true
+            }
+            lastWasDigit = text.count == 1 && text.unicodeScalars.allSatisfy { (48...57).contains($0.value) }
+            return false
+        }
+        if !composing && !pinyinInput {
+            if let mapped = mapChinesePunctuation(text) {
+                lastWasDigit = false
+                client.insertText(mapped, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+                return true
+            }
+            lastWasDigit = text.count == 1 && text.unicodeScalars.allSatisfy { (48...57).contains($0.value) }
+            return false
+        }
+        lastWasDigit = false
         return inputText(text, client: sender)
     }
     override func candidates(_ sender: Any!) -> [Any]! {
@@ -120,7 +171,7 @@ final class InputController: IMKInputController {
     private func cancel(to client: IMKTextInput?) {
         MacInputPanel.dismiss(owner: self)
         if composing { apply(session.command(3), to: client) }
-        composing = false; choices = []; candidateWindow?.hide()
+        composing = false; choices = []; page = 0; selectedIndex = 0; nativePage = 0; nativeHasNext = false; candidateWindow?.hide()
     }
     override func menu() -> NSMenu! {
         let menu = NSMenu(title: "知墨")
@@ -131,6 +182,7 @@ final class InputController: IMKInputController {
             menu.addItem(status)
         }
         for (title, action) in [(pinyin ? "中文拼音 ✓ · 切换英文" : "英文直输 ✓ · 切换中文", #selector(toggleLanguage)),
+                                (chinesePunctuation ? "中文标点 ✓ · Ctrl+." : "英文标点 ✓ · Ctrl+.", #selector(togglePunctuation)),
                                 ("离线单字手写", #selector(handwriting)), ("离线语音", #selector(speech)),
                                 (UserDefaults.standard.bool(forKey: "LearningEnabled") ? "关闭本地词频学习" : "启用本地词频学习（默认关闭）", #selector(toggleLearning))] {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: ""); item.target = self; menu.addItem(item)
@@ -141,6 +193,39 @@ final class InputController: IMKInputController {
         guard eligible else { return }
         cancel(to: targetClient as? IMKTextInput)
         if session.switchEngine(pinyin ? "latin" : "pinyin.reference") { pinyin.toggle() }
+    }
+    @objc private func togglePunctuation() {
+        chinesePunctuation.toggle()
+    }
+    private func mapChinesePunctuation(_ text: String) -> String? {
+        guard chinesePunctuation, !capsLock, text.count == 1 else { return nil }
+        if lastWasDigit && (text == "." || text == ":") { return nil }
+        switch text {
+        case ",": return "，"
+        case ".": return "。"
+        case "?": return "？"
+        case "!": return "！"
+        case ":": return "："
+        case ";": return "；"
+        case "(": return "（"
+        case ")": return "）"
+        case "<": return "《"
+        case ">": return "》"
+        case "[": return "【"
+        case "]": return "】"
+        case "\\": return "、"
+        case "^": return "……"
+        case "_": return "——"
+        case "~": return "～"
+        case "$": return "￥"
+        case "\"":
+            doubleQuoteOpen.toggle()
+            return doubleQuoteOpen ? "“" : "”"
+        case "'":
+            singleQuoteOpen.toggle()
+            return singleQuoteOpen ? "‘" : "’"
+        default: return nil
+        }
     }
     @objc private func toggleLearning() {
         let value = !UserDefaults.standard.bool(forKey: "LearningEnabled")
@@ -202,12 +287,13 @@ final class InputController: IMKInputController {
     private func apply(_ actions: [Any], to client: IMKTextInput?) {
         for item in actions {
             if let name = item as? String, name == "CloseComposition" {
-                composing = false; choices = []; candidateWindow.hide()
+                composing = false; choices = []; page = 0; selectedIndex = 0; nativePage = 0; nativeHasNext = false; candidateWindow.hide()
                 client?.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
                 continue
             }
             guard let action = item as? [String: Any] else { continue }
             if let text = action["CommitText"] as? String {
+                composing = false; choices = []; page = 0; selectedIndex = 0; nativePage = 0; nativeHasNext = false
                 client?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
             } else if let composition = action["UpdateComposition"] as? [String: Any],
                       let segments = composition["segments"] as? [[String: Any]] {
@@ -217,6 +303,9 @@ final class InputController: IMKInputController {
             } else if let values = action["ShowCandidates"] as? [[String: Any]] {
                 choices = values; page = 0; selectedIndex = 0; candidateWindow.update()
                 if values.isEmpty { candidateWindow.hide() } else { candidateWindow.show(kIMKLocateCandidatesBelowHint) }
+            } else if let pageInfo = action["CandidatePage"] as? [String: Any] {
+                nativePage = pageInfo["index"] as? Int ?? 0
+                nativeHasNext = pageInfo["has_next"] as? Bool ?? false
             }
         }
     }

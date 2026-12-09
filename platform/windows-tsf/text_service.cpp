@@ -254,7 +254,7 @@ HRESULT TextService::OnSetFocus(BOOL foreground) {
     status_bar_.Hide();
     CloseDesktopPanel();
     ++generation_;
-    HideCandidates();
+    ClearCandidateState();
     (void)session_.command(3);
     composing_ = false;
     ITfRange* range = nullptr;
@@ -278,13 +278,23 @@ HRESULT TextService::OnSetFocus(BOOL foreground) {
 HRESULT TextService::OnTestKeyDown(ITfContext* context, WPARAM key, LPARAM, BOOL* eaten) {
   if (!eaten) return E_INVALIDARG;
   if (key == VK_CAPITAL || key == VK_SHIFT) ShowModeIndicator();
+  const bool shift_only = (key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT) &&
+                          GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_MENU) >= 0 &&
+                          GetKeyState(VK_LWIN) >= 0 && GetKeyState(VK_RWIN) >= 0;
+  if (shift_only) shift_tap_candidate_ = true;
+  else shift_tap_candidate_ = false;
   // Even a native/pass-through key invalidates an outstanding panel result.
   if (desktop_context_) { ++generation_; CloseDesktopPanel(); }
   *eaten = ShouldEat(context, key);
+  if (!*eaten && key != VK_SHIFT && key != VK_LSHIFT && key != VK_RSHIFT && key != VK_CAPITAL) {
+    last_was_digit_ = (key >= '0' && key <= '9' && GetKeyState(VK_SHIFT) >= 0) ||
+                      (key >= VK_NUMPAD0 && key <= VK_NUMPAD9);
+  }
   return S_OK;
 }
 HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM key, LPARAM, BOOL* eaten) {
   if (!eaten) return E_INVALIDARG;
+  if (key != VK_SHIFT && key != VK_LSHIFT && key != VK_RSHIFT) shift_tap_candidate_ = false;
   ++generation_;
   CloseDesktopPanel();
   *eaten = ProcessKey(context, key);
@@ -296,9 +306,17 @@ HRESULT TextService::OnTestKeyUp(ITfContext*, WPARAM key, LPARAM, BOOL* eaten) {
   *eaten = FALSE;
   return S_OK;
 }
-HRESULT TextService::OnKeyUp(ITfContext*, WPARAM key, LPARAM, BOOL* eaten) {
+HRESULT TextService::OnKeyUp(ITfContext* context, WPARAM key, LPARAM, BOOL* eaten) {
   if (!eaten) return E_INVALIDARG;
   if (key == VK_CAPITAL || key == VK_SHIFT) ShowModeIndicator();
+  if ((key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT) && shift_tap_candidate_) {
+    shift_tap_candidate_ = false;
+    if (context && DetectScope(context) != 1 &&
+        GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_MENU) >= 0 &&
+        GetKeyState(VK_LWIN) >= 0 && GetKeyState(VK_RWIN) >= 0) {
+      ClickModeIndicator();
+    }
+  }
   *eaten = FALSE;
   return S_OK;
 }
@@ -315,25 +333,39 @@ HRESULT TextService::OnCompositionTerminated(TfEditCookie, ITfComposition* compo
     return S_OK;
   }
   composing_ = false;
-  HideCandidates();
+  ClearCandidateState();
   (void)session_.command(3);
   return S_OK;
 }
 
 bool TextService::ShouldEat(ITfContext* context, WPARAM key) const {
   if (context && DesktopShortcut(key) && DetectScope(context)!=1) return true;
+  if (context && key == VK_OEM_PERIOD && GetKeyState(VK_CONTROL) < 0 &&
+      GetKeyState(VK_SHIFT) >= 0 && GetKeyState(VK_MENU) >= 0 &&
+      GetKeyState(VK_LWIN) >= 0 && GetKeyState(VK_RWIN) >= 0 &&
+      DetectScope(context) != 1) return true;
   if (!context || GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0 ||
       GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0) return false;
   if (DetectScope(context) == 1) return false;
   if (key == VK_SPACE && GetKeyState(VK_SHIFT) < 0) return true;
   if (!pinyin_) return false; // Direct native English, with no auto-completion.
   if (key == VK_CAPITAL) return composing_;
-  if (UseNativeCase((GetKeyState(VK_CAPITAL) & 1) != 0, GetKeyState(VK_SHIFT) < 0,
+  const bool shift = GetKeyState(VK_SHIFT) < 0;
+  if (UseNativeCase((GetKeyState(VK_CAPITAL) & 1) != 0, shift,
                     key >= 'A' && key <= 'Z')) return composing_;
-  if ((key >= 'A' && key <= 'Z') || (key == VK_OEM_7 && GetKeyState(VK_SHIFT) >= 0)) return true;
+  if ((key >= 'A' && key <= 'Z') || (key == VK_OEM_7 && !shift && (composing_ || !chinese_punctuation_))) return true;
+  if (composing_ && ((key == VK_OEM_MINUS && !shift) || (key == VK_OEM_PLUS && !shift))) return true;
+  if (chinese_punctuation_ && (GetKeyState(VK_CAPITAL) & 1) == 0) {
+    bool tmp_dq = double_quote_open_;
+    bool tmp_sq = single_quote_open_;
+    if (MapChinesePunctuationKey(static_cast<unsigned>(key), shift, last_was_digit_, tmp_dq, tmp_sq) != nullptr) {
+      return true;
+    }
+  }
   if (composing_ && IsLiteralBoundaryKey(static_cast<unsigned>(key))) return true;
   return composing_ && (key == VK_BACK || key == VK_SPACE || key == VK_RETURN ||
                         key == VK_ESCAPE || key == VK_LEFT || key == VK_RIGHT ||
+                        key == VK_UP || key == VK_DOWN ||
                         key == VK_PRIOR || key == VK_NEXT || (key >= '1' && key <= '9'));
 }
 
@@ -415,8 +447,14 @@ HRESULT TextService::ProcessKeyLocked(TfEditCookie cookie, ITfContext* context, 
     OpenDesktopPanel(cookie, context, key==VK_F10 || key==0x10002);
     return S_OK;
   }
+  if (key == VK_OEM_PERIOD && GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_SHIFT) >= 0) {
+    chinese_punctuation_ = !chinese_punctuation_;
+    ShowModeIndicator();
+    return S_OK;
+  }
+  const bool shift_held = GetKeyState(VK_SHIFT) < 0;
   if (!shift_space && (key == VK_CAPITAL ||
-      UseNativeCase((GetKeyState(VK_CAPITAL) & 1) != 0, GetKeyState(VK_SHIFT) < 0,
+      UseNativeCase((GetKeyState(VK_CAPITAL) & 1) != 0, shift_held,
                     key >= 'A' && key <= 'Z'))) {
     // Preserve the raw spelling before returning the original key to the host.
     // Do not choose a Chinese candidate or synthesize US-layout uppercase text.
@@ -425,6 +463,7 @@ HRESULT TextService::ProcessKeyLocked(TfEditCookie cookie, ITfContext* context, 
       const auto result = ApplyActions(cookie, context, session_.structured_actions());
       if (FAILED(result)) return S_OK; // Never replay after a partial edit.
     }
+    last_was_digit_ = false;
     ShowModeIndicator();
     return S_FALSE;
   } else if (shift_space) {
@@ -434,11 +473,79 @@ HRESULT TextService::ProcessKeyLocked(TfEditCookie cookie, ITfContext* context, 
       pinyin_ = !pinyin_;
       return E_FAIL;
     }
+    last_was_digit_ = false;
     ShowModeIndicator();
+  } else if (composing_ && ((key == VK_OEM_MINUS && !shift_held) || (key == VK_OEM_PLUS && !shift_held))) {
+    if (key == VK_OEM_MINUS) {
+      if (candidate_page_ > 0) {
+        --candidate_page_;
+        selected_candidate_ = 0;
+        ShowCandidates(cookie, context, current_candidates_);
+        return S_OK;
+      }
+      if (native_page_ > 0) {
+        if (!session_.command(6)) return E_FAIL;
+      } else {
+        return S_OK;
+      }
+    } else {
+      if ((candidate_page_ + 1) * 9 < current_candidates_.size()) {
+        ++candidate_page_;
+        selected_candidate_ = 0;
+        ShowCandidates(cookie, context, current_candidates_);
+        return S_OK;
+      }
+      if (native_has_next_) {
+        if (!session_.command(7)) return E_FAIL;
+      } else {
+        return S_OK;
+      }
+    }
+  } else if (chinese_punctuation_ && (GetKeyState(VK_CAPITAL) & 1) == 0 &&
+             !(key == VK_OEM_7 && !shift_held && composing_) &&
+             !(key >= '1' && key <= '9' && !shift_held && composing_)) {
+    bool dq = double_quote_open_;
+    bool sq = single_quote_open_;
+    if (const wchar_t* mapped = MapChinesePunctuationKey(
+            static_cast<unsigned>(key), shift_held, last_was_digit_, dq, sq)) {
+      if (composing_) {
+        const size_t highlighted = candidate_page_ * 9 + selected_candidate_;
+        const bool ok = highlighted < current_candidates_.size()
+                            ? session_.select(current_candidates_[highlighted].id)
+                            : session_.command(2);
+        if (!ok) return E_FAIL;
+        const auto res = ApplyActions(cookie, context, session_.structured_actions());
+        if (FAILED(res)) return S_OK;
+      }
+      double_quote_open_ = dq;
+      single_quote_open_ = sq;
+      last_was_digit_ = false;
+      return Commit(cookie, context, mapped);
+    }
+    if (composing_ && IsLiteralBoundaryKey(static_cast<unsigned>(key))) {
+      const size_t highlighted = candidate_page_ * 9 + selected_candidate_;
+      const bool ok = highlighted < current_candidates_.size()
+                          ? session_.select(current_candidates_[highlighted].id)
+                          : session_.command(2);
+      if (!ok) return E_FAIL;
+      const auto result = ApplyActions(cookie, context, session_.structured_actions());
+      if (FAILED(result)) {
+        (void)session_.command(3);
+        EndComposition(cookie);
+        return S_OK;
+      }
+      last_was_digit_ = (key >= '0' && key <= '9' && !shift_held) ||
+                        (key >= VK_NUMPAD0 && key <= VK_NUMPAD9);
+      return S_FALSE;
+    }
   } else if (composing_ && IsLiteralBoundaryKey(static_cast<unsigned>(key)) &&
-             !(key == VK_OEM_7 && GetKeyState(VK_SHIFT) >= 0) &&
-             !(key >= '1' && key <= '9' && GetKeyState(VK_SHIFT) >= 0)) {
-    if (!session_.command(2)) return E_FAIL;
+             !(key == VK_OEM_7 && !shift_held) &&
+             !(key >= '1' && key <= '9' && !shift_held)) {
+    const size_t highlighted = candidate_page_ * 9 + selected_candidate_;
+    const bool ok = highlighted < current_candidates_.size()
+                        ? session_.select(current_candidates_[highlighted].id)
+                        : session_.command(2);
+    if (!ok) return E_FAIL;
     // Finish TSF composition synchronously, then let the host insert the original
     // key. No US-layout punctuation table and no ToUnicode dead-key side effects.
     const auto result = ApplyActions(cookie, context, session_.structured_actions());
@@ -447,20 +554,60 @@ HRESULT TextService::ProcessKeyLocked(TfEditCookie cookie, ITfContext* context, 
       EndComposition(cookie);
       return S_OK; // Do not replay a key after a partially applied edit.
     }
+    last_was_digit_ = (key >= '0' && key <= '9' && !shift_held) ||
+                      (key >= VK_NUMPAD0 && key <= VK_NUMPAD9);
     return S_FALSE;
-  } else if (key >= '1' && key <= '9' && composing_ && GetKeyState(VK_SHIFT) >= 0) {
-    const auto actions = session_.structured_actions();
-    for (const auto& action : actions) {
-      if (action.kind == 2 && static_cast<size_t>(key - '1') < action.candidates.size()) {
-        if (!session_.select(action.candidates[static_cast<size_t>(key - '1')].id)) return E_FAIL;
-        break;
+  } else if (composing_ && (key == VK_UP || key == VK_DOWN)) {
+    const size_t page_start = candidate_page_ * 9;
+    const size_t page_count = page_start < current_candidates_.size()
+                                  ? std::min<size_t>(9, current_candidates_.size() - page_start)
+                                  : 0;
+    if (page_count > 1) {
+      if (key == VK_UP) {
+        selected_candidate_ = selected_candidate_ == 0 ? page_count - 1 : selected_candidate_ - 1;
+      } else {
+        selected_candidate_ = (selected_candidate_ + 1) % page_count;
       }
+      if (candidate_window_) InvalidateRect(candidate_window_, nullptr, FALSE);
     }
+    return S_OK;
+  } else if (composing_ && key == VK_PRIOR) {
+    if (candidate_page_ > 0) {
+      --candidate_page_;
+      selected_candidate_ = 0;
+      ShowCandidates(cookie, context, current_candidates_);
+      return S_OK;
+    }
+    if (native_page_ > 0) {
+      if (!session_.command(6)) return E_FAIL;
+    } else {
+      return S_OK;
+    }
+  } else if (composing_ && key == VK_NEXT) {
+    if ((candidate_page_ + 1) * 9 < current_candidates_.size()) {
+      ++candidate_page_;
+      selected_candidate_ = 0;
+      ShowCandidates(cookie, context, current_candidates_);
+      return S_OK;
+    }
+    if (native_has_next_) {
+      if (!session_.command(7)) return E_FAIL;
+    } else {
+      return S_OK;
+    }
+  } else if (key >= '1' && key <= '9' && composing_ && GetKeyState(VK_SHIFT) >= 0) {
+    const size_t index = candidate_page_ * 9 + static_cast<size_t>(key - '1');
+    if (index >= current_candidates_.size()) return S_OK;
+    if (!session_.select(current_candidates_[index].id)) return E_FAIL;
   } else if (key >= 'A' && key <= 'Z') {
     char value[2] = {static_cast<char>(pinyin_ || !uppercase ? key - 'A' + 'a' : key), 0};
     if (!session_.feed(value)) return E_FAIL;
   } else if (key == VK_OEM_7) {
     if (!session_.feed("'")) return E_FAIL;
+  } else if (key == VK_SPACE && composing_ &&
+             candidate_page_ * 9 + selected_candidate_ < current_candidates_.size()) {
+    const size_t index = candidate_page_ * 9 + selected_candidate_;
+    if (!session_.select(current_candidates_[index].id)) return E_FAIL;
   } else {
     unsigned command = 3;
     if (key == VK_BACK) command = 0;
@@ -598,7 +745,7 @@ void TextService::EndComposition(TfEditCookie cookie) {
   }
   composing_ = false;
   composition_text_.clear();
-  HideCandidates();
+  ClearCandidateState();
 }
 
 HRESULT TextService::ApplyActions(TfEditCookie cookie, ITfContext* context,
@@ -606,9 +753,20 @@ HRESULT TextService::ApplyActions(TfEditCookie cookie, ITfContext* context,
   HRESULT result = S_OK;
   for (const auto& action : actions) {
     if (action.kind == 1) result = SetComposition(cookie, context, Utf8ToWide(action.text));
-    else if (action.kind == 2) ShowCandidates(cookie, context, action.candidates);
-    else if (action.kind == 3) result = Commit(cookie, context, Utf8ToWide(action.text));
-    else if (action.kind == 4) EndComposition(cookie);
+    else if (action.kind == 2) {
+      current_candidates_ = action.candidates;
+      candidate_page_ = 0;
+      selected_candidate_ = 0;
+      ShowCandidates(cookie, context, current_candidates_);
+    } else if (action.kind == 3) {
+      ClearCandidateState();
+      result = Commit(cookie, context, Utf8ToWide(action.text));
+    } else if (action.kind == 4) {
+      EndComposition(cookie);
+    } else if (action.kind == 6) {
+      native_page_ = action.page_index;
+      native_has_next_ = action.has_next;
+    }
     if (FAILED(result)) return result;
   }
   return result;
@@ -650,6 +808,7 @@ void TextService::StatusAction(unsigned action, POINT point) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     AppendMenuW(menu, MF_STRING, 1, pinyin_ ? L"切换到英文" : L"切换到中文拼音");
+    AppendMenuW(menu, MF_STRING | (chinese_punctuation_ ? MF_CHECKED : 0), 8, L"中文标点（Ctrl+.）");
     AppendMenuW(menu, MF_STRING, 2, L"手写输入（Ctrl+Shift+H）");
     AppendMenuW(menu, MF_STRING, 3, L"离线语音（Ctrl+Shift+F10）");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -665,6 +824,7 @@ void TextService::StatusAction(unsigned action, POINT point) {
     return;
   }
   if (action == 1) { ClickModeIndicator(); return; }
+  if (action == 8) { chinese_punctuation_ = !chinese_punctuation_; ShowModeIndicator(); return; }
   if (action == 6 || action == 7) {
     StatusBar::SetVertical(action == 7);
     ShowModeIndicator();
@@ -841,13 +1001,19 @@ void TextService::ShowCandidates(TfEditCookie cookie, ITfContext* context,
   const auto previous = SelectObject(dc, font);
   std::vector<int> widths;
   int total = px(16 + 48);
-  for (size_t i = 0; i < candidates.size() && i < 9; ++i) {
-    auto label = std::to_wstring(i + 1) + L"." + Utf8ToWide(candidates[i].display);
+  const size_t page_start = candidate_page_ * 9;
+  const size_t page_end = std::min(candidates.size(), page_start + 9);
+  for (size_t idx = page_start; idx < page_end; ++idx) {
+    const size_t i = idx - page_start;
+    auto label = std::to_wstring(i + 1) + L"." + Utf8ToWide(candidates[idx].display);
     SIZE size{};
     GetTextExtentPoint32W(dc, label.c_str(), static_cast<int>(label.size()), &size);
     widths.push_back(std::clamp(static_cast<int>(size.cx) + px(14), px(48), px(180)));
     total += widths.back();
     candidate_labels_.push_back(std::move(label));
+  }
+  if (!candidate_labels_.empty() && selected_candidate_ >= candidate_labels_.size()) {
+    selected_candidate_ = 0;
   }
   SelectObject(dc, previous);
   DeleteObject(font);
@@ -917,7 +1083,7 @@ void TextService::PaintCandidates(HWND window) {
   SetTextColor(dc, RGB(154, 171, 222));
   DrawTextW(dc, L"知墨", -1, &brand, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
   for (size_t i = 0; i < candidate_labels_.size(); ++i) {
-    SetTextColor(dc, i == 0 ? RGB(238, 65, 79) : RGB(77, 111, 255));
+    SetTextColor(dc, i == selected_candidate_ ? RGB(238, 65, 79) : RGB(77, 111, 255));
     auto cell = candidate_cells_[i];
     DrawTextW(dc, candidate_labels_[i].c_str(), -1, &cell,
         DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -951,6 +1117,15 @@ void TextService::ClickCandidate(POINT point) {
 }
 void TextService::HideCandidates() {
   if (candidate_window_) ShowWindow(candidate_window_, SW_HIDE);
+}
+
+void TextService::ClearCandidateState() {
+  current_candidates_.clear();
+  candidate_page_ = 0;
+  selected_candidate_ = 0;
+  native_page_ = 0;
+  native_has_next_ = false;
+  HideCandidates();
 }
 
 }  // namespace zhimo

@@ -35,4 +35,45 @@ constexpr unsigned MergeInputScope(unsigned current, int scope) {
   if (scope == 1) return 3;  // IS_URL
   return current;
 }
+
+// Maps US-layout virtual keys + Shift state to Chinese full-width punctuation.
+// Returns nullptr when key is not mapped or when a decimal/colon follows a digit.
+inline const wchar_t* MapChinesePunctuationKey(unsigned key, bool shift, bool after_digit,
+                                               bool& double_quote_open,
+                                               bool& single_quote_open) {
+  if (after_digit && ((key == 0xbe && !shift) || (key == 0xba && shift))) return nullptr;
+  if (key == 0xde) {  // VK_OEM_7 (' / ")
+    if (shift) {
+      double_quote_open = !double_quote_open;
+      return double_quote_open ? L"\u201c" : L"\u201d";
+    }
+    single_quote_open = !single_quote_open;
+    return single_quote_open ? L"\u2018" : L"\u2019";
+  }
+  if (!shift) {
+    switch (key) {
+      case 0xbc: return L"\uff0c";  // , -> ，
+      case 0xbe: return L"\u3002";  // . -> 。
+      case 0xba: return L"\uff1b";  // ; -> ；
+      case 0xdb: return L"\u3010";  // [ -> 【
+      case 0xdd: return L"\u3011";  // ] -> 】
+      case 0xdc: return L"\u3001";  // \ -> 、
+      default: return nullptr;
+    }
+  }
+  switch (key) {
+    case '1': return L"\uff01";  // ! -> ！
+    case '4': return L"\uffe5";  // $ -> ￥
+    case '6': return L"\u2026\u2026";  // ^ -> ……
+    case '9': return L"\uff08";  // ( -> （
+    case '0': return L"\uff09";  // ) -> ）
+    case 0xbd: return L"\u2014\u2014";  // _ -> ——
+    case 0xba: return L"\uff1a";  // : -> ：
+    case 0xbc: return L"\u300a";  // < -> 《
+    case 0xbe: return L"\u300b";  // > -> 》
+    case 0xbf: return L"\uff1f";  // ? -> ？
+    case 0xc0: return L"\uff5e";  // ~ -> ～
+    default: return nullptr;
+  }
+}
 }  // namespace zhimo

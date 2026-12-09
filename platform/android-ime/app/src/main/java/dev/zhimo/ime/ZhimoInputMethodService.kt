@@ -63,6 +63,7 @@ class ZhimoInputMethodService : InputMethodService() {
     private var handwritingPanel: HandwritingPanel? = null
     private var keyPreview: PopupWindow? = null
     private var t9ContentSignature: String? = null
+    private var viewStyleSignature: String? = null
     private var candidateRevision = 0L
     private var speechRecognizer: SpeechRecognizer? = null
     private var recognizerIsOnDevice: Boolean? = null
@@ -97,7 +98,9 @@ class ZhimoInputMethodService : InputMethodService() {
     private var lastCandidates = JSONArray()
     private var keyboardStateInitialized = false
     private var activeEditorIdentity: EditorIdentity? = null
-    private var uppercase = false
+    private var shiftState = ShiftState.LOWER
+    private val uppercase: Boolean get() = shiftState.isUppercase
+    private var lastCommittedDigit = false
     private var oneHandMode = OneHandMode.CENTER
     private var keyboardSize = KeyboardSize.STANDARD
     private var highContrast = false
@@ -186,7 +189,8 @@ class ZhimoInputMethodService : InputMethodService() {
             nineKeyPinyin = preferences.getBoolean("pinyin_nine_key", false)
             keyboardPage = PlatformPolicy.initialKeyboardPage(attribute?.inputType ?: InputType.TYPE_CLASS_TEXT)
             chineseSymbols = pinyin
-            uppercase = false
+            shiftState = ShiftState.LOWER
+            lastCommittedDigit = false
             oneHandMode = OneHandMode.fromStored(preferences.getString("one_hand_mode", null))
             keyboardSize = KeyboardSize.fromStored(preferences.getString("keyboard_size", null))
             highContrast = preferences.getBoolean("high_contrast", false)
@@ -219,10 +223,13 @@ class ZhimoInputMethodService : InputMethodService() {
             else -> 0
         }
         val engine = selectedEngine()
+        val shuangpinScheme = preferences.getInt("shuangpin_scheme", 0)
+        val fuzzyFlags = preferences.getInt("fuzzy_pinyin_flags", 0)
         inputQueue.dispatch {
             NativeIme.setPrivacy(handle, allowLearning, allowNetwork)
             NativeIme.setApplicationId(handle, application)
             NativeIme.setScope(handle, scope)
+            NativeIme.setPinyinOptions(handle, shuangpinScheme, fuzzyFlags)
             NativeIme.switchEngine(handle, engine)
             if (initializeKeyboardState) NativeIme.command(handle, 3)
         }
@@ -260,12 +267,17 @@ class ZhimoInputMethodService : InputMethodService() {
         super.onFinishInputView(finishingInput)
     }
 
+    private fun currentViewStyleSignature(): String =
+        "$keyboardTextSize|$highContrast|${darkMode()}|${resources.configuration.orientation}|${resources.configuration.fontScale}"
+
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         feedback.prepare()
-        // Rebuild surfaces as well as labels so returning from settings applies
-        // text size and contrast even when the editor itself did not change.
-        if (::keyboardRows.isInitialized) setInputView(onCreateInputView())
+        // Rebuild surfaces only when theme, text size, contrast, or layout metrics
+        // actually changed, avoiding unnecessary view-tree churn on every focus switch.
+        if (::keyboardRows.isInitialized && viewStyleSignature != currentViewStyleSignature()) {
+            setInputView(onCreateInputView())
+        }
         if (::candidates.isInitialized) {
             candidates.removeAllViews()
             if (hasComposition && lastCandidates.length() > 0) showCandidatePage(lastCandidates, 0)
@@ -295,6 +307,7 @@ class ZhimoInputMethodService : InputMethodService() {
     }
 
     override fun onCreateInputView(): View {
+        viewStyleSignature = currentViewStyleSignature()
         val basePadding = dp(4)
         // Include known navigation insets in the FIRST measurement. Applying
         // them only during inset dispatch can shrink the already measured body.
@@ -377,7 +390,7 @@ class ZhimoInputMethodService : InputMethodService() {
 
     private var pinyin = false
 
-    private fun toggleEngine() {
+    private fun toggleEngine(initialShift: ShiftState = ShiftState.LOWER) {
         if (keyboardPage == KeyboardPage.HANDWRITING && handwritingPanel?.canLeave() == false) return
         val previous = pinyin
         if (!resetCompositionForModeChange()) return
@@ -386,7 +399,8 @@ class ZhimoInputMethodService : InputMethodService() {
             pinyin = previous
         } else {
             hasComposition = false
-            uppercase = false
+            shiftState = if (pinyin) ShiftState.LOWER else initialShift
+            lastCommittedDigit = false
         }
         renderKeyboard()
         renderActions()
@@ -451,6 +465,11 @@ class ZhimoInputMethodService : InputMethodService() {
         }
         // Mode changes and literals finish the current word, never discard it.
         if (hasComposition) {
+            // Nine-key digits are internal codes; never commit raw digits when no candidate exists.
+            if (pinyin && nineKeyPinyin && lastCandidates.length() == 0) {
+                showImeMessage("请先调整拼音或清空后再切换")
+                return false
+            }
             if (NativeIme.command(handle, 2) != 0) {
                 showImeMessage("当前输入未能提交，请重试或选词")
                 return false
@@ -606,11 +625,24 @@ class ZhimoInputMethodService : InputMethodService() {
         if (pinyin && hasComposition && !localPreedit.trimEnd().endsWith("'")) feed("'")
     }
 
+    private fun shiftKeyLabel(): String = when (shiftState) {
+        ShiftState.LOWER -> "⇧"
+        ShiftState.ONCE -> "⇧"
+        ShiftState.LOCKED -> "⇧ 大写"
+    }
+
     private fun refreshSegmentationKey() {
         segmentationKey?.apply {
-            val label = if (pinyin && hasComposition) "分词" else if (!pinyin && uppercase) "⇧ 大写" else "⇧"
+            val label = if (pinyin && hasComposition) "分词" else if (!pinyin) shiftKeyLabel() else "⇧"
             if (text.toString() != label) text = label
-            contentDescription = if (pinyin && hasComposition) "拼音手动分词" else if (pinyin) "切换到英文大写" else "切换字母大小写"
+            isSelected = !pinyin && shiftState.isUppercase
+            contentDescription = when {
+                pinyin && hasComposition -> "拼音手动分词"
+                pinyin -> "切换到英文大写"
+                shiftState == ShiftState.LOCKED -> "大写锁定，点击恢复小写"
+                shiftState == ShiftState.ONCE -> "单次大写，再点锁定大写"
+                else -> "切换单次大写"
+            }
         }
     }
 
@@ -620,11 +652,11 @@ class ZhimoInputMethodService : InputMethodService() {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER
         if (!pinyin) {
-            addView(key(if (uppercase) "⇧ 大写" else "⇧", 0.9f, 12f) {
+            addView(key(shiftKeyLabel(), 0.9f, 12f) {
                 if (keyboardPage == KeyboardPage.HANDWRITING && handwritingPanel?.canLeave() == false) return@key
-                uppercase = !uppercase
+                shiftState = shiftState.onTap()
                 renderKeyboard()
-            })
+            }.apply { isSelected = shiftState.isUppercase })
         } else {
             addView(key(if (nineKeyPinyin) "26键" else "9键", 0.9f, 12f) {
                 if (keyboardPage != KeyboardPage.TEXT) showKeyboardPage(KeyboardPage.TEXT)
@@ -640,6 +672,9 @@ class ZhimoInputMethodService : InputMethodService() {
         addView(key("😊", 0.9f, 18f, "表情键盘") { showKeyboardPage(KeyboardPage.EMOJI) }.apply {
             setOnLongClickListener { showKeyboardTools(this); true }
         })
+        if (!passwordScope) {
+            addView(key("粘贴", 0.85f, 13f, "粘贴剪贴板文字") { commitClipboard() })
+        }
         addView(key(oneHandLabel(), 0.8f, 14f, "切换单手键盘位置") {
             if (keyboardPage != KeyboardPage.HANDWRITING || handwritingPanel?.canLeave() != false) cycleOneHandMode()
         })
@@ -673,10 +708,11 @@ class ZhimoInputMethodService : InputMethodService() {
 
     private fun showKeyboardTools(anchor: View = candidateStrip.getChildAt(candidateStrip.childCount - 1)) {
         val popup = android.widget.PopupMenu(this, anchor)
-        listOf("123", "符号", "手写", if (nineKeyPinyin) "26键" else "9键", "切换中英", "表情", "切换单手键盘位置", "个人词库", "撤销上次学习").forEachIndexed { index, label ->
-            popup.menu.add(0, index, if (index >= 7) index - 7 else index + 2, label)
+        listOf("123", "符号", "手写", if (nineKeyPinyin) "26键" else "9键", "切换中英", "表情", "切换单手键盘位置", "个人词库", "撤销上次学习", "粘贴剪贴板").forEachIndexed { index, label ->
+            popup.menu.add(0, index, if (index >= 7) index - 7 else index + 3, label)
         }
         popup.menu.findItem(3).isEnabled = pinyin
+        popup.menu.findItem(9).isEnabled = !passwordScope
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 0 -> showKeyboardPage(KeyboardPage.NUMBER)
@@ -694,6 +730,7 @@ class ZhimoInputMethodService : InputMethodService() {
                 6 -> if (keyboardPage != KeyboardPage.HANDWRITING || handwritingPanel?.canLeave() != false) cycleOneHandMode()
                 7 -> showPersonalWords(anchor)
                 8 -> changePersonalWord("", 2)
+                9 -> commitClipboard()
             }
             true
         }
@@ -779,7 +816,9 @@ class ZhimoInputMethodService : InputMethodService() {
         gravity = Gravity.CENTER
         keys.forEach { (label, value) ->
             val parts = label.split('\n', limit = 2)
+            val digitShortcut = if (value == "'") "1" else value
             addView(key(if (value == "'") "分词" else parts.last(), labelSizeSp = KeyboardTypography.T9, description = label,
+                longPressValue = digitShortcut,
                 secondaryLabel = parts.first(), role = KeyboardKeyRole.CHARACTER) { if (value == "'") insertPinyinBoundary() else feed(value) })
         }
         layoutParams = keyboardRowParams()
@@ -967,16 +1006,17 @@ class ZhimoInputMethodService : InputMethodService() {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER
         val bottom = keys == "zxcvbnm"
-        if (bottom) addView(key(if (!pinyin && uppercase) "⇧ 大写" else "⇧", sideWeight, 20f,
+        if (bottom) addView(key(if (!pinyin) shiftKeyLabel() else "⇧", sideWeight, 20f,
             if (pinyin) "切换到英文大写" else "切换字母大小写") {
             if (pinyin && hasComposition) insertPinyinBoundary()
-            else if (pinyin) { uppercase = true; toggleEngine() } else { uppercase = !uppercase; renderKeyboard() }
+            else if (pinyin) toggleEngine(initialShift = ShiftState.ONCE)
+            else { shiftState = shiftState.onTap(); renderKeyboard() }
         }.also { segmentationKey = it; refreshSegmentationKey() }) else if (sideWeight > 0f) addView(keySpacer(sideWeight))
         keys.forEach { character ->
             val value = transform(character)
             addView(key(
-                value.uppercase(), description = value,
-                longPressValue = KeyboardUiModel.longPressValue(character),
+                if (!pinyin && !uppercase) value.lowercase() else value.uppercase(), description = value,
+                longPressValue = KeyboardUiModel.longPressValue(character, chinese = pinyin),
                 preview = true,
                 role = KeyboardKeyRole.CHARACTER,
             ) { feed(value) })
@@ -1181,12 +1221,36 @@ class ZhimoInputMethodService : InputMethodService() {
     }
 
     private fun feed(text: String) {
-        engineEdit({ NativeIme.feed(handle, text) })
+        lastCommittedDigit = false
+        val dropOneShotShift = !pinyin && shiftState == ShiftState.ONCE
+        engineEdit({ NativeIme.feed(handle, text) }) {
+            if (dropOneShotShift && shiftState == ShiftState.ONCE) {
+                shiftState = ShiftState.LOWER
+                renderKeyboard()
+            }
+        }
     }
 
     private fun commitLiteral(text: String, refreshKeyboard: Boolean = true): Boolean {
         if (hasComposition && !resetCompositionForModeChange()) return false
-        if (currentInputConnection?.commitText(text, 1) != true) return false
+        val connection = currentInputConnection ?: return false
+        // Smart half-width decimal point / colon directly after a digit (e.g. 3.14, 12:30).
+        val effective = when {
+            lastCommittedDigit && text == "。" -> "."
+            lastCommittedDigit && text == "：" -> ":"
+            else -> text
+        }
+        val committed = if (KeyboardUiModel.isPairedSymbol(effective) && effective.length == 2) {
+            connection.beginBatchEdit()
+            val ok = connection.commitText(effective.substring(0, 1), 1) &&
+                connection.commitText(effective.substring(1, 2), 0)
+            connection.endBatchEdit()
+            ok
+        } else {
+            connection.commitText(effective, 1)
+        }
+        if (!committed) return false
+        lastCommittedDigit = effective.length == 1 && effective[0] in '0'..'9'
         candidates.removeAllViews()
         updateCandidateHeader()
         if (refreshKeyboard) renderKeyboard()
@@ -1201,18 +1265,22 @@ class ZhimoInputMethodService : InputMethodService() {
 
     private fun pressSpace() {
         if (!PlatformPolicy.shouldRouteEditingToEngine(keyboardPage)) {
-            currentInputConnection.commitText(" ", 1)
+            currentInputConnection?.commitText(" ", 1)
             return
         }
         val wasComposing = hasComposition
-        if (pinyin && nineKeyPinyin && wasComposing) {
+        if (!wasComposing) {
+            currentInputConnection?.commitText(" ", 1)
+            return
+        }
+        if (pinyin && nineKeyPinyin) {
             pressEnter()
             return
         }
         command(2) {
-            if (wasComposing) scheduleLearningSave()
+            scheduleLearningSave()
             if (PlatformPolicy.shouldInsertLiteralSpace(pinyin, wasComposing)) {
-                currentInputConnection.commitText(" ", 1)
+                currentInputConnection?.commitText(" ", 1)
             }
         }
     }
@@ -1224,39 +1292,43 @@ class ZhimoInputMethodService : InputMethodService() {
             return
         }
         val wasComposing = hasComposition
-        command(0) {
-            if (PlatformPolicy.shouldFallbackToEditor(wasComposing)) deletePreviousEditorGrapheme()
+        if (!wasComposing) {
+            deletePreviousEditorGrapheme()
+            return
         }
+        command(0)
     }
 
     private fun deletePreviousEditorGrapheme() {
+        val connection = currentInputConnection ?: return
         if (passwordScope) {
-            currentInputConnection.deleteSurroundingTextInCodePoints(1, 0)
+            connection.deleteSurroundingTextInCodePoints(1, 0)
             return
         }
-        val before = currentInputConnection.getTextBeforeCursor(64, 0)?.toString().orEmpty()
+        val before = connection.getTextBeforeCursor(64, 0)?.toString().orEmpty()
         val utf16Length = PlatformText.previousGraphemeUtf16Length(before)
-        if (utf16Length > 0) currentInputConnection.deleteSurroundingText(utf16Length, 0)
+        if (utf16Length > 0) connection.deleteSurroundingText(utf16Length, 0)
     }
 
     private fun pressEnter() {
         if (!PlatformPolicy.shouldRouteEditingToEngine(keyboardPage)) {
-            if (!sendDefaultEditorAction(false)) currentInputConnection.commitText("\n", 1)
+            if (!sendDefaultEditorAction(false)) currentInputConnection?.commitText("\n", 1)
             return
         }
         val wasComposing = hasComposition
+        if (!wasComposing) {
+            if (!sendDefaultEditorAction(false)) currentInputConnection?.commitText("\n", 1)
+            return
+        }
         // Nine-key digits are an internal spelling code, not text to submit.
-        if (pinyin && nineKeyPinyin && wasComposing) {
+        if (pinyin && nineKeyPinyin) {
             val candidate = lastCandidates.optJSONObject(0)
             if (candidate != null) selectCandidate(candidate.getString("id"))
             else android.widget.Toast.makeText(this, "请调整拼音或选择左侧读音", android.widget.Toast.LENGTH_SHORT).show()
             return
         }
         command(1) {
-            if (wasComposing) scheduleLearningSave()
-            if (PlatformPolicy.shouldFallbackToEditor(wasComposing) && !sendDefaultEditorAction(false)) {
-                currentInputConnection.commitText("\n", 1)
-            }
+            scheduleLearningSave()
         }
     }
 

@@ -6,6 +6,32 @@
 #include <utility>
 
 namespace zhimo {
+namespace {
+void ParseCandidatePage(std::string_view json, size_t& page_index, bool& has_next) {
+  const size_t marker = json.rfind("\"CandidatePage\"");
+  if (marker == std::string_view::npos) return;
+  const size_t open = json.find('{', marker);
+  const size_t close = open == std::string_view::npos ? std::string_view::npos : json.find('}', open);
+  if (open == std::string_view::npos || close == std::string_view::npos) return;
+  const std::string_view body = json.substr(open, close - open + 1);
+  if (const size_t idx = body.find("\"index\":"); idx != std::string_view::npos) {
+    size_t pos = idx + 8;
+    while (pos < body.size() && body[pos] == ' ') ++pos;
+    size_t value = 0;
+    bool parsed = false;
+    while (pos < body.size() && body[pos] >= '0' && body[pos] <= '9') {
+      value = value * 10 + static_cast<size_t>(body[pos] - '0');
+      parsed = true;
+      ++pos;
+    }
+    if (parsed) page_index = value;
+  }
+  if (const size_t next = body.find("\"has_next\":"); next != std::string_view::npos) {
+    has_next = body.find("true", next) != std::string_view::npos;
+  }
+}
+}  // namespace
+
 CoreSession::CoreSession(const std::filesystem::path& data_directory) {
   const auto native_utf8 = data_directory.u8string();
   const std::string directory(native_utf8.begin(), native_utf8.end());
@@ -77,6 +103,11 @@ std::vector<Action> CoreSession::structured_actions() {
   for (size_t action_index = 0; action_index < action_count; ++action_index) {
     Action action;
     action.kind = ime_runtime_action_kind(handle_, action_index);
+    if (action.kind == 6) {
+      if (const char* json = ime_runtime_last_actions_json(handle_)) {
+        ParseCandidatePage(json, action.page_index, action.has_next);
+      }
+    }
     if (const char* value = ime_runtime_action_text(handle_, action_index)) {
       action.text = value;
     }

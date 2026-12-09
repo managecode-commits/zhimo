@@ -145,9 +145,17 @@ class ZhimoEngine(IBus.Engine):
             self.runtime = None
         self.candidates: list[str] = []
         self.lookup_table: IBus.LookupTable | None = None
+        self.native_page = 0
+        self.native_has_next = False
         self.composing = False
         self.pinyin = True
         self.caps_lock = False
+        self.chinese_punctuation = True
+        self.double_quote_open = False
+        self.single_quote_open = False
+        self.last_was_digit = False
+        self.shift_tap_toggle = True
+        self.shift_tap_candidate = False
         self.scope = 0
         self.handwriting = None
         self.focused = False
@@ -164,8 +172,20 @@ class ZhimoEngine(IBus.Engine):
             IBus.PropState.UNCHECKED,
             None,
         )
+        self.punctuation_property = IBus.Property.new(
+            "Punctuation",
+            IBus.PropType.NORMAL,
+            IBus.Text.new_from_string("中文标点（Ctrl+.）"),
+            "",
+            IBus.Text.new_from_string("切换中英文标点（Ctrl+.）"),
+            True,
+            True,
+            IBus.PropState.UNCHECKED,
+            None,
+        )
         self.mode_properties = IBus.PropList()
         self.mode_properties.append(self.mode_property)
+        self.mode_properties.append(self.punctuation_property)
         for key, label in (("Handwriting", "手写输入"), ("Speech", "离线语音输入")):
             self.mode_properties.append(IBus.Property.new(key, IBus.PropType.NORMAL,
                 IBus.Text.new_from_string(label), "", IBus.Text.new_from_string(label),
@@ -181,6 +201,13 @@ class ZhimoEngine(IBus.Engine):
         if register:
             self.register_properties(self.mode_properties)
         self.update_property(self.mode_property)
+        punct_prop = getattr(self, "punctuation_property", None)
+        if punct_prop is not None:
+            cn_punct = getattr(self, "chinese_punctuation", False)
+            punct_prop.set_label(IBus.Text.new_from_string("中文标点（Ctrl+.）" if cn_punct else "英文标点（Ctrl+.）"))
+            punct_prop.set_symbol(IBus.Text.new_from_string("。，" if cn_punct else ".,"))
+            punct_prop.set_sensitive(self.runtime is not None and self.scope != 1)
+            self.update_property(punct_prop)
 
     def do_enable(self) -> None:
         self.publish_mode(register=True)
@@ -199,6 +226,8 @@ class ZhimoEngine(IBus.Engine):
                 self.composing = False
                 self.candidates = []
                 self.lookup_table = None
+                self.native_page = 0
+                self.native_has_next = False
                 continue
             if not isinstance(action, dict):
                 continue
@@ -219,11 +248,17 @@ class ZhimoEngine(IBus.Engine):
                     table.append_candidate(IBus.Text.new_from_string(display))
                 self.lookup_table = table
                 self.update_lookup_table(table, bool(candidates))
+            elif "CandidatePage" in action:
+                page_info = action["CandidatePage"]
+                self.native_page = int(page_info.get("index", 0))
+                self.native_has_next = bool(page_info.get("has_next", False))
             elif "CommitText" in action:
                 self.commit_text(IBus.Text.new_from_string(action["CommitText"]))
                 self.composing = False
                 self.candidates = []
                 self.lookup_table = None
+                self.native_page = 0
+                self.native_has_next = False
                 self.hide_lookup_table()
             elif "CloseComposition" in action:
                 self.hide_preedit_text()
@@ -231,6 +266,8 @@ class ZhimoEngine(IBus.Engine):
                 self.composing = False
                 self.candidates = []
                 self.lookup_table = None
+                self.native_page = 0
+                self.native_has_next = False
 
     def update_context(self) -> bool:
         if not self.runtime:
@@ -251,6 +288,8 @@ class ZhimoEngine(IBus.Engine):
         self.composing = False
         self.candidates = []
         self.lookup_table = None
+        self.native_page = 0
+        self.native_has_next = False
         self.hide_preedit_text()
         self.hide_lookup_table()
 
@@ -277,6 +316,44 @@ class ZhimoEngine(IBus.Engine):
             print(f"Zhimo candidate selection failed: {error}", file=sys.stderr)
             return False
 
+    def map_chinese_punctuation(self, character: str) -> str | None:
+        if not getattr(self, "chinese_punctuation", False):
+            return None
+        if getattr(self, "last_was_digit", False) and character in (".", ":"):
+            return None
+        if character == '"':
+            opened = not getattr(self, "double_quote_open", False)
+            self.double_quote_open = opened
+            return "“" if opened else "”"
+        if character == "'":
+            opened = not getattr(self, "single_quote_open", False)
+            self.single_quote_open = opened
+            return "‘" if opened else "’"
+        mapping = {
+            ",": "，",
+            ".": "。",
+            "?": "？",
+            "!": "！",
+            ":": "：",
+            ";": "；",
+            "(": "（",
+            ")": "）",
+            "<": "《",
+            ">": "》",
+            "[": "【",
+            "]": "】",
+            "\\": "、",
+            "^": "……",
+            "_": "——",
+            "~": "～",
+            "$": "￥",
+        }
+        return mapping.get(character)
+
+    def toggle_punctuation(self) -> None:
+        self.chinese_punctuation = not getattr(self, "chinese_punctuation", False)
+        self.publish_mode()
+
     def do_process_key_event(self, keyval: int, keycode: int, state: int) -> bool:
         del keycode
         released = bool(state & IBus.ModifierType.RELEASE_MASK)
@@ -288,7 +365,31 @@ class ZhimoEngine(IBus.Engine):
         if caps != self.caps_lock:
             self.caps_lock = caps
             self.publish_mode()
+        is_shift_key = keyval in (IBus.KEY_Shift_L, IBus.KEY_Shift_R)
+        blocked_mods = IBus.ModifierType.CONTROL_MASK | IBus.ModifierType.MOD1_MASK | IBus.ModifierType.SUPER_MASK
+        if getattr(self, "shift_tap_toggle", False):
+            if is_shift_key and not released and not (state & blocked_mods):
+                self.shift_tap_candidate = True
+                return False
+            if is_shift_key and released:
+                should_toggle = getattr(self, "shift_tap_candidate", False)
+                self.shift_tap_candidate = False
+                if should_toggle and not (state & blocked_mods) and self.runtime and self.scope != 1:
+                    self.toggle_mode()
+                    return True
+                return False
+            if not released:
+                self.shift_tap_candidate = False
         if state & IBus.ModifierType.RELEASE_MASK:
+            return False
+        if (
+            keyval == IBus.KEY_period
+            and (state & IBus.ModifierType.CONTROL_MASK)
+            and not (state & (IBus.ModifierType.SHIFT_MASK | IBus.ModifierType.MOD1_MASK | IBus.ModifierType.SUPER_MASK))
+        ):
+            if self.runtime and self.scope != 1:
+                self.toggle_punctuation()
+                return True
             return False
         if keyval in (IBus.KEY_h, IBus.KEY_H, IBus.KEY_F10) and state & IBus.ModifierType.CONTROL_MASK and state & IBus.ModifierType.SHIFT_MASK and not state & (IBus.ModifierType.MOD1_MASK | IBus.ModifierType.SUPER_MASK):
             if self.scope == 1 or not self.runtime or not self.focused:
@@ -330,12 +431,14 @@ class ZhimoEngine(IBus.Engine):
                 index += (self.lookup_table.get_cursor_pos() // size) * size
             if index < len(self.candidates):
                 return self.select_candidate_at(index)
-        if self.composing and keyval in (IBus.KEY_Up, IBus.KEY_Down, IBus.KEY_Page_Up, IBus.KEY_Page_Down):
+        if self.composing and keyval in (IBus.KEY_Up, IBus.KEY_Down, IBus.KEY_Page_Up, IBus.KEY_Page_Down, IBus.KEY_minus, IBus.KEY_equal):
             operations = {
                 IBus.KEY_Up: self.do_cursor_up,
                 IBus.KEY_Down: self.do_cursor_down,
                 IBus.KEY_Page_Up: self.do_page_up,
                 IBus.KEY_Page_Down: self.do_page_down,
+                IBus.KEY_minus: self.do_page_up,
+                IBus.KEY_equal: self.do_page_down,
             }
             operations[keyval]()
             return True
@@ -348,22 +451,27 @@ class ZhimoEngine(IBus.Engine):
         }
         if keyval in commands:
             if not self.composing:
+                self.last_was_digit = False
                 return False
+            self.last_was_digit = False
             if keyval == IBus.KEY_space and self.lookup_table and self.candidates:
                 return self.select_candidate_at(self.lookup_table.get_cursor_pos())
             self.apply_actions(self.runtime.command(commands[keyval]))
             return True
-        codepoint = IBus.keyval_to_unicode(keyval)
-        character = codepoint if isinstance(codepoint, str) else (chr(codepoint) if codepoint else "")
         if character and self.composing and character.isprintable() and not (character.isascii() and (character.isalpha() or character == "'")):
-            # Finish the selected word before forwarding the original punctuation
-            # or digit. Never leave a stale preedit behind literal characters.
+            # Finish the selected word before handling punctuation or digit.
             if self.lookup_table and self.candidates:
                 self.select_candidate_at(self.lookup_table.get_cursor_pos())
             else:
                 self.apply_actions(self.runtime.command(2))
+            self.last_was_digit = character.isascii() and character.isdigit()
+            mapped = ZhimoEngine.map_chinese_punctuation(self, character)
+            if mapped is not None:
+                self.commit_text(IBus.Text.new_from_string(mapped))
+                return True
             return False
-        if character and (character.isascii() and (character.isalpha() or character == "'")):
+        if character and (character.isascii() and (character.isalpha() or (character == "'" and (self.composing or not getattr(self, "chinese_punctuation", False))))):
+            self.last_was_digit = False
             try:
                 self.apply_actions(self.runtime.feed(character.lower() if self.pinyin else character))
                 return True
@@ -371,6 +479,12 @@ class ZhimoEngine(IBus.Engine):
                 print(f"Zhimo key processing failed: {error}", file=sys.stderr)
                 self.reset_composition()
                 return False
+        if character and not self.composing and character.isprintable():
+            mapped = ZhimoEngine.map_chinese_punctuation(self, character)
+            self.last_was_digit = character.isascii() and character.isdigit()
+            if mapped is not None:
+                self.commit_text(IBus.Text.new_from_string(mapped))
+                return True
         return False
 
     def do_reset(self) -> None:
@@ -379,7 +493,10 @@ class ZhimoEngine(IBus.Engine):
 
     def do_candidate_clicked(self, index: int, button: int, state: int) -> None:
         del button, state
-        if index < len(self.candidates):
+        if self.lookup_table:
+            size = self.lookup_table.get_page_size()
+            index += (self.lookup_table.get_cursor_pos() // size) * size
+        if 0 <= index < len(self.candidates):
             self.select_candidate_at(index)
 
     def do_cursor_up(self) -> None:
@@ -393,15 +510,29 @@ class ZhimoEngine(IBus.Engine):
     def do_page_up(self) -> None:
         if self.lookup_table and self.lookup_table.page_up():
             self.update_lookup_table(self.lookup_table, True)
+            return
+        if self.runtime and self.composing and getattr(self, "native_page", 0) > 0:
+            try:
+                self.apply_actions(self.runtime.command(6))
+            except Exception as error:
+                print(f"Zhimo native page-up failed: {error}", file=sys.stderr)
 
     def do_page_down(self) -> None:
         if self.lookup_table and self.lookup_table.page_down():
             self.update_lookup_table(self.lookup_table, True)
+            return
+        if self.runtime and self.composing and getattr(self, "native_has_next", False):
+            try:
+                self.apply_actions(self.runtime.command(7))
+            except Exception as error:
+                print(f"Zhimo native page-down failed: {error}", file=sys.stderr)
 
     def do_property_activate(self, prop_name: str, prop_state: int) -> None:
         del prop_state
         if prop_name in ("mode", "InputMode"):
             self.toggle_mode()
+        elif prop_name == "Punctuation":
+            self.toggle_punctuation()
         elif prop_name in ("Handwriting", "Speech"):
             self.open_desktop_panel("handwriting" if prop_name == "Handwriting" else "speech")
 

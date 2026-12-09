@@ -15,7 +15,7 @@ use ime_core::{
 };
 use ime_data::{merge_records, migrate_json_to_sqlite, JsonFileStore, LearningModel, SqliteStore};
 use ime_engine_latin::LatinEngine;
-use ime_engine_pinyin::PinyinEngine;
+use ime_engine_pinyin::{FuzzyConfig, PinyinEngine, ShuangpinScheme};
 use ime_engine_router::LanguageRouter;
 use ime_speech::whisper_cpp::WhisperCppProvider;
 use ime_speech::{
@@ -130,6 +130,9 @@ fn create_handle_with_engine(
         &device_id,
         stored_records,
     )));
+    if let Some(directory) = data_dir {
+        pinyin.load_quick_phrases(&directory.join("quick_phrases.tsv"));
+    }
     let latin_engine: Arc<dyn InputEngine> = latin.clone();
     let pinyin_engine: Arc<dyn InputEngine> = pinyin.clone();
     let mut child_engines = vec![Arc::clone(&latin_engine), Arc::clone(&pinyin_engine)];
@@ -818,6 +821,30 @@ pub unsafe extern "C" fn ime_runtime_manage_word(
     }
 }
 
+/// Configures the reference pinyin engine's shuangpin scheme and fuzzy-pinyin bitflags.
+/// `shuangpin_scheme`: 0 Quanpin, 1 Xiaohe, 2 Ziranma, 3 Microsoft.
+///
+/// # Safety
+/// `handle` must be valid and exclusively accessed.
+#[no_mangle]
+pub unsafe extern "C" fn ime_runtime_set_pinyin_options(
+    handle: *mut ImeHandle,
+    shuangpin_scheme: u32,
+    fuzzy_flags: u32,
+) -> i32 {
+    let Some(handle) = handle.as_mut() else {
+        return -1;
+    };
+    let Some(scheme) = ShuangpinScheme::from_code(shuangpin_scheme) else {
+        return -2;
+    };
+    handle.pinyin.set_shuangpin_scheme(scheme);
+    handle
+        .pinyin
+        .set_fuzzy_config(FuzzyConfig::from_bits(fuzzy_flags));
+    0
+}
+
 /// Records explicit positive/negative feedback. Kind: 0 selected, 1 rejected,
 /// 2 deleted, 3 undone.
 ///
@@ -863,19 +890,26 @@ pub unsafe extern "C" fn ime_runtime_feedback(
     if !handle.context.effective_learning_allowed() {
         return -5;
     }
-    handle
-        .runtime
-        .apply_feedback(
-            &handle.session,
-            &FeedbackEvent {
-                candidate_id: CandidateId(candidate_id.to_owned()),
-                input_signature: input_signature.to_owned(),
-                committed_text: committed_text.to_owned(),
-                kind,
-                language,
-            },
-        )
-        .map_or(-6, |()| 0)
+    let result = handle.runtime.apply_feedback(
+        &handle.session,
+        &FeedbackEvent {
+            candidate_id: CandidateId(candidate_id.to_owned()),
+            input_signature: input_signature.to_owned(),
+            committed_text: committed_text.to_owned(),
+            kind,
+            language,
+        },
+    );
+    if result.is_err() {
+        return -6;
+    }
+    if let Some(writer) = &handle.learning_writer {
+        writer.submit(merge_records(
+            handle.latin.learning_records(),
+            handle.pinyin.learning_records(),
+        ));
+    }
+    0
 }
 
 /// Creates an offline whisper.cpp speech worker.
@@ -1427,6 +1461,32 @@ mod tests {
             ime_runtime_free(reopened);
         }
         std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[test]
+    fn c_abi_configures_shuangpin_and_fuzzy_pinyin_options() {
+        let engine = CString::new("pinyin.reference").expect("engine");
+        let nihc = CString::new("nihc").expect("xiaohe");
+        let zongguo = CString::new("zongguo").expect("fuzzy");
+        unsafe {
+            let handle = ime_runtime_new_with_engine(engine.as_ptr());
+            assert!(!handle.is_null());
+            assert_eq!(ime_runtime_set_pinyin_options(handle, 99, 0), -2);
+            assert_eq!(ime_runtime_set_pinyin_options(handle, 1, 0), 0);
+            assert_eq!(ime_runtime_feed_utf8(handle, nihc.as_ptr()), 0);
+            let xiaohe_actions = CStr::from_ptr(ime_runtime_last_actions_json(handle))
+                .to_str()
+                .expect("json");
+            assert!(xiaohe_actions.contains("你好"));
+            assert_eq!(ime_runtime_send_command(handle, 3), 0);
+            assert_eq!(ime_runtime_set_pinyin_options(handle, 0, 1), 0);
+            assert_eq!(ime_runtime_feed_utf8(handle, zongguo.as_ptr()), 0);
+            let fuzzy_actions = CStr::from_ptr(ime_runtime_last_actions_json(handle))
+                .to_str()
+                .expect("json");
+            assert!(fuzzy_actions.contains("中国"));
+            ime_runtime_free(handle);
+        }
     }
 
     #[cfg(feature = "native-librime")]

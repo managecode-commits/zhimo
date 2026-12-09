@@ -107,6 +107,33 @@ int main() {
     if (action.kind == 3 && action.text == "你好") committed = true;
   }
   if (!committed || !session.flush()) return 1;
-  std::cout << "TSF core probe passed: default Pinyin, per-key nihao, space commit, mode switches, candidate selection\n";
+  // Verify CandidatePage metadata (kind 6) and native page-down work across pages.
+  if (!session.feed("64")) return 1;
+  bool saw_page0_next = false;
+  for (const auto& action : session.structured_actions()) {
+    if (action.kind == 6 && action.page_index == 0 && action.has_next) saw_page0_next = true;
+  }
+  if (!saw_page0_next || !session.command(7)) return 1;
+  bool saw_page1 = false;
+  for (const auto& action : session.structured_actions()) {
+    if (action.kind == 6 && action.page_index == 1) saw_page1 = true;
+  }
+  if (!saw_page1 || !session.command(3)) return 1;
+  // Verify Windows Chinese punctuation mapping, paired quotes, and digit-decimal rule.
+  bool dq = false, sq = false;
+  const wchar_t* comma = zhimo::MapChinesePunctuationKey(0xbc, false, false, dq, sq);
+  const wchar_t* period = zhimo::MapChinesePunctuationKey(0xbe, false, false, dq, sq);
+  const wchar_t* decimal = zhimo::MapChinesePunctuationKey(0xbe, false, true, dq, sq);
+  const wchar_t* q1 = zhimo::MapChinesePunctuationKey(0xde, true, false, dq, sq);
+  const wchar_t* q2 = zhimo::MapChinesePunctuationKey(0xde, true, false, dq, sq);
+  if (!comma || std::wstring_view(comma) != L"\uff0c" ||
+      !period || std::wstring_view(period) != L"\u3002" ||
+      decimal != nullptr ||
+      !q1 || std::wstring_view(q1) != L"\u201c" ||
+      !q2 || std::wstring_view(q2) != L"\u201d") {
+    std::cerr << "Chinese punctuation mapping probe failed\n";
+    return 1;
+  }
+  std::cout << "TSF core probe passed: default Pinyin, per-key nihao, space commit, mode switches, candidate selection, paging, punctuation\n";
   return 0;
 }

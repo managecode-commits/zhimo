@@ -137,6 +137,13 @@ Java_dev_zhimo_ime_NativeIme_manageWord(JNIEnv *env, jobject, jlong value, jstri
 }
 
 extern "C" JNIEXPORT jint JNICALL
+Java_dev_zhimo_ime_NativeIme_setPinyinOptions(JNIEnv *, jobject, jlong value, jint shuangpin_scheme,
+                                              jint fuzzy_flags) {
+  return ime_runtime_set_pinyin_options(handle(value), static_cast<unsigned int>(shuangpin_scheme),
+                                        static_cast<unsigned int>(fuzzy_flags));
+}
+
+extern "C" JNIEXPORT jint JNICALL
 Java_dev_zhimo_ime_NativeIme_flush(JNIEnv *, jobject, jlong value) {
   return ime_runtime_flush(handle(value));
 }

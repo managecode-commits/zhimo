@@ -2,7 +2,7 @@
 //! Reference Latin engine used to validate the language-neutral runtime contract.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use ime_core::{
     Action, ActionBatch, Candidate, CandidateId, Composition, EngineError, EngineMetadata,
@@ -63,38 +63,63 @@ impl LatinEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let query = text.to_lowercase();
-        let mut words = [
-            "hello", "help", "held", "world", "input", "method", "language", "keyboard",
-        ]
-        .into_iter()
-        .filter_map(|word| {
-            let prefix = word.starts_with(&query);
-            let distance = levenshtein(&query, word);
-            (prefix || (query.len() >= 3 && distance <= 1)).then_some((word, distance, prefix))
-        })
-        .map(|(word, distance, prefix)| {
-            let score = learning.score(text, word);
-            let bounded_score = i32::try_from(score).unwrap_or(i32::MAX);
-            Candidate {
-                id: CandidateId(format!("latin:{word}")),
-                display_text: word.to_owned(),
-                commit_text: word.to_owned(),
-                language: Some("en".to_owned()),
-                source: "latin.reference".to_owned(),
-                score: (if prefix { 100.0 } else { 50.0 }) - f64::from(distance)
-                    + f64::from(bounded_score) * 10.0,
-                annotation: if score != 0 {
-                    Some(format!("learned score {score}"))
-                } else if !prefix {
-                    Some("spelling correction".to_owned())
+        let all_upper = text.len() >= 2
+            && text
+                .chars()
+                .all(|c| !c.is_ascii_alphabetic() || c.is_ascii_uppercase())
+            && text.chars().any(|c| c.is_ascii_uppercase());
+        let title_case = !all_upper && text.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+        let mut words = english_lexicon()
+            .iter()
+            .filter_map(|entry| {
+                let prefix = entry.lower.starts_with(&query);
+                let exact = entry.lower == query;
+                let distance = if prefix {
+                    0
+                } else if query.len() >= 3 && entry.lower.len().abs_diff(query.len()) <= 1 {
+                    levenshtein(&query, &entry.lower)
                 } else {
-                    None
-                },
-                learning_allowed: true,
-            }
-        })
-        .collect::<Vec<_>>();
-        words.sort_by(|left, right| right.score.total_cmp(&left.score));
+                    u32::MAX
+                };
+                (prefix || distance <= 1).then_some((entry, distance, prefix, exact))
+            })
+            .map(|(entry, distance, prefix, exact)| {
+                let formatted = format_case(&entry.word, all_upper, title_case);
+                let score = learning.score(text, &formatted);
+                let bounded_score = i32::try_from(score).unwrap_or(i32::MAX);
+                let base = if exact {
+                    200.0
+                } else if prefix {
+                    100.0
+                } else {
+                    50.0
+                };
+                Candidate {
+                    id: CandidateId(format!("latin:{formatted}")),
+                    display_text: formatted.clone(),
+                    commit_text: formatted,
+                    language: Some("en".to_owned()),
+                    source: "latin.reference".to_owned(),
+                    score: base + f64::from(entry.weight) / 1000.0 - f64::from(distance) * 10.0
+                        + f64::from(bounded_score) * 20.0,
+                    annotation: if score != 0 {
+                        Some(format!("learned score {score}"))
+                    } else if !prefix {
+                        Some("spelling correction".to_owned())
+                    } else {
+                        None
+                    },
+                    learning_allowed: true,
+                }
+            })
+            .collect::<Vec<_>>();
+        words.sort_by(|left, right| {
+            right
+                .score
+                .total_cmp(&left.score)
+                .then_with(|| left.commit_text.cmp(&right.commit_text))
+        });
+        words.truncate(20);
         ActionBatch(vec![
             Action::UpdateComposition(composition),
             Action::ShowCandidates(words),
@@ -252,11 +277,78 @@ fn levenshtein(left: &str, right: &str) -> u32 {
     u32::try_from(previous[right.chars().count()]).unwrap_or(u32::MAX)
 }
 
+struct EnglishEntry {
+    word: String,
+    lower: String,
+    weight: i32,
+}
+
+fn english_lexicon() -> &'static [EnglishEntry] {
+    static LEXICON: OnceLock<Vec<EnglishEntry>> = OnceLock::new();
+    LEXICON.get_or_init(|| {
+        let mut by_word = HashMap::<String, EnglishEntry>::new();
+        for line in include_str!("../data/english_lexicon.tsv")
+            .lines()
+            .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+        {
+            let mut fields = line.split('\t');
+            let Some(word) = fields.next().map(str::trim).filter(|w| !w.is_empty()) else {
+                continue;
+            };
+            let weight = fields
+                .next()
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .unwrap_or(5000);
+            let lower = word.to_ascii_lowercase();
+            by_word
+                .entry(lower.clone())
+                .and_modify(|existing| {
+                    if weight > existing.weight {
+                        existing.weight = weight;
+                        word.clone_into(&mut existing.word);
+                    }
+                })
+                .or_insert_with(|| EnglishEntry {
+                    word: word.to_owned(),
+                    lower,
+                    weight,
+                });
+        }
+        by_word.into_values().collect()
+    })
+}
+
+fn format_case(word: &str, all_upper: bool, title_case: bool) -> String {
+    if word.chars().any(|c| c.is_ascii_uppercase()) {
+        return if all_upper {
+            word.to_ascii_uppercase()
+        } else {
+            word.to_owned()
+        };
+    }
+    if all_upper {
+        return word.to_ascii_uppercase();
+    }
+    if title_case {
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            return format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
+        }
+    }
+    word.to_owned()
+}
+
 fn next_word_candidates(word: &str) -> Vec<Candidate> {
     let next = match word.to_ascii_lowercase().as_str() {
-        "hello" => &["world", "there"][..],
-        "input" => &["method"][..],
-        "language" => &["model"][..],
+        "hello" => &["world", "there", "everyone"][..],
+        "input" => &["method", "text", "mode"][..],
+        "language" => &["model", "pack", "engine"][..],
+        "thank" | "see" => &["you"][..],
+        "good" => &["morning", "afternoon", "evening", "night"][..],
+        "how" => &["are", "about", "much", "to"][..],
+        "please" => &["check", "send", "let", "update"][..],
+        "happy" => &["birthday", "weekend"][..],
+        "i" => &["am", "have", "think", "will", "need"][..],
         _ => &[],
     };
     next.iter()
@@ -387,6 +479,49 @@ mod tests {
             .expect("commit");
         assert!(committed.0.iter().any(|action| {
             matches!(action, Action::ShowCandidates(values) if values.iter().any(|value| value.commit_text == "world"))
+        }));
+    }
+
+    #[test]
+    fn preserves_title_and_upper_case_and_covers_common_tech_terms() {
+        let engine = LatinEngine::new();
+        let session = SessionId("case-latin".to_owned());
+        engine.create_session(&session).expect("session");
+        let title = engine
+            .process(
+                &session,
+                &InputEvent::Text("Hel".to_owned()),
+                &InputContext::default(),
+            )
+            .expect("title");
+        assert!(title.0.iter().any(|action| {
+            matches!(action, Action::ShowCandidates(values) if values.iter().any(|value| value.commit_text == "Hello"))
+        }));
+        engine
+            .process(&session, &InputEvent::Reset, &InputContext::default())
+            .expect("reset");
+        let upper = engine
+            .process(
+                &session,
+                &InputEvent::Text("HEL".to_owned()),
+                &InputContext::default(),
+            )
+            .expect("upper");
+        assert!(upper.0.iter().any(|action| {
+            matches!(action, Action::ShowCandidates(values) if values.iter().any(|value| value.commit_text == "HELLO"))
+        }));
+        engine
+            .process(&session, &InputEvent::Reset, &InputContext::default())
+            .expect("reset");
+        let brand = engine
+            .process(
+                &session,
+                &InputEvent::Text("iph".to_owned()),
+                &InputContext::default(),
+            )
+            .expect("brand");
+        assert!(brand.0.iter().any(|action| {
+            matches!(action, Action::ShowCandidates(values) if values.iter().any(|value| value.commit_text == "iPhone"))
         }));
     }
 }

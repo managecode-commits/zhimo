@@ -20,6 +20,8 @@ struct Action final {
   unsigned int kind = 0;
   std::string text;
   std::vector<Candidate> candidates;
+  size_t page_index = 0;
+  bool has_next = false;
 };
 
 class CoreSession final {

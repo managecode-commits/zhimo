@@ -1,0 +1,155 @@
+# Copyright © 2026 立方田 <managecode@gmail.com>
+# Mixed Chinese-English, technical, and brand terms for seamless bilingual typing.
+# Format: reading<TAB>text<TAB>weight
+iphone	iPhone	2000
+ipad	iPad	1800
+macbook	MacBook	1800
+imac	iMac	1500
+airpods	AirPods	1500
+ios	iOS	1800
+macos	macOS	1800
+ipados	iPadOS	1500
+android	Android	2000
+windows	Windows	2000
+linux	Linux	2000
+ubuntu	Ubuntu	1800
+debian	Debian	1800
+harmonyos	HarmonyOS	1500
+wifi	Wi-Fi	2200
+wifi	WiFi	1800
+app	App	2000
+app	APP	1600
+api	API	2200
+sdk	SDK	2000
+url	URL	2000
+uri	URI	1500
+pdf	PDF	2200
+ppt	PPT	2000
+word	Word	1800
+excel	Excel	2000
+office	Office	1800
+wps	WPS	2000
+ai	AI	2200
+llm	LLM	1800
+cpu	CPU	2000
+gpu	GPU	2000
+npu	NPU	1600
+ram	RAM	1500
+rom	ROM	1400
+ssd	SSD	1800
+usb	USB	2000
+hdmi	HDMI	1800
+nfc	NFC	1800
+gps	GPS	1800
+vpn	VPN	1800
+dns	DNS	1800
+ssh	SSH	1800
+http	HTTP	1800
+https	HTTPS	1800
+tcp	TCP	1600
+udp	UDP	1500
+json	JSON	2000
+yaml	YAML	1800
+xml	XML	1600
+html	HTML	1800
+css	CSS	1800
+sql	SQL	2000
+sqlite	SQLite	1800
+mysql	MySQL	1800
+redis	Redis	1800
+nginx	Nginx	1600
+docker	Docker	2000
+git	Git	2000
+github	GitHub	2200
+gitlab	GitLab	1600
+vscode	VSCode	2000
+python	Python	2200
+rust	Rust	2000
+java	Java	2000
+kotlin	Kotlin	1800
+swift	Swift	1800
+golang	Go	1600
+cpp	C++	2000
+typescript	TypeScript	1800
+javascript	JavaScript	1800
+nodejs	Node.js	1800
+react	React	1800
+vue	Vue	1800
+onnx	ONNX	1600
+rime	Rime	1800
+zhimo	Zhimo	1500
+chatgpt	ChatGPT	2200
+openai	OpenAI	2000
+deepseek	DeepSeek	2200
+claude	Claude	2000
+gemini	Gemini	2000
+wechat	WeChat	1800
+qq	QQ	2200
+chrome	Chrome	2000
+firefox	Firefox	1800
+safari	Safari	1800
+edge	Edge	1600
+figma	Figma	1800
+notion	Notion	1800
+slack	Slack	1600
+zoom	Zoom	1600
+teams	Teams	1600
+email	Email	1800
+ok	OK	2200
+vip	VIP	2000
+ktv	KTV	1800
+ceo	CEO	1800
+cto	CTO	1600
+pm	PM	1500
+ui	UI	1800
+ux	UX	1600
+oled	OLED	1800
+led	LED	1800
+bluetooth	Bluetooth	1500
+a gu	A股	2200
+h gu	H股	1800
+b zhan	B站	2200
+t xu	T恤	2000
+u pan	U盘	2200
+ip di zhi	IP地址	2000
+qr ma	QR码	1600
+er wei ma	二维码	1800
+a si zhi	A4纸	1800
+wu ji	5G	1600
+si ji	4G	1400
+san di	3D	1600
+si kei	4K	1600
+aa zhi	AA制	1800
+ab ce shi	A/B测试	1500
+c wei	C位	1800
+k ge	K歌	1800
+v xin	V信	1200
+x guang	X光	1800
+ct jian cha	CT检查	1600
+kpi	KPI	1800
+okr	OKR	1800
+pr	PR	1600
+ci	CI	1500
+cd	CD	1400
+qa	QA	1500
+saas	SaaS	1800
+paas	PaaS	1500
+iaas	IaaS	1400
+iot	IoT	1600
+ar	AR	1500
+vr	VR	1600
+mr	MR	1400
+rgb	RGB	1600
+dpi	DPI	1800
+fps	FPS	1800
+hdr	HDR	1600
+mp3	MP3	1600
+mp4	MP4	1800
+png	PNG	1800
+jpg	JPG	1800
+svg	SVG	1800
+zip	ZIP	1800
+apk	APK	2000
+deb	DEB	1600
+exe	EXE	1600
+dll	DLL	1600

@@ -76,6 +76,7 @@ class TextService final :
   void ShowCandidates(TfEditCookie cookie, ITfContext* context,
                       const std::vector<Candidate>& candidates);
   void HideCandidates();
+  void ClearCandidateState();
   static LRESULT CALLBACK CandidateWindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
   void PaintCandidates(HWND window);
   void ClickCandidate(POINT point);
@@ -93,6 +94,11 @@ class TextService final :
   ITfComposition* composition_ = nullptr;
   CoreSession session_;
   bool pinyin_ = true;
+  bool chinese_punctuation_ = true;
+  bool double_quote_open_ = false;
+  bool single_quote_open_ = false;
+  bool last_was_digit_ = false;
+  bool shift_tap_candidate_ = false;
   bool keyboard_foreground_ = true;
   bool composing_ = false;
   HWND candidate_window_ = nullptr;
@@ -102,6 +108,11 @@ class TextService final :
   ITfContext* desktop_context_ = nullptr;
   ITfRange* desktop_anchor_ = nullptr;
   std::wstring composition_text_;
+  std::vector<Candidate> current_candidates_;
+  size_t candidate_page_ = 0;
+  size_t selected_candidate_ = 0;
+  size_t native_page_ = 0;
+  bool native_has_next_ = false;
   std::vector<std::wstring> candidate_labels_;
   std::vector<RECT> candidate_cells_;
   RECT previous_page_{};

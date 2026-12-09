@@ -13,6 +13,9 @@ typedef struct ImeHandle ImeHandle;
 const char *ime_runtime_personal_words(ImeHandle *handle);
 const char *ime_runtime_learning_notice(ImeHandle *handle);
 int ime_runtime_manage_word(ImeHandle *handle, const char *word, unsigned int operation);
+/* Configure pinyin scheme (0 Quanpin, 1 Xiaohe, 2 Ziranma, 3 Microsoft) and fuzzy bitmask. */
+int ime_runtime_set_pinyin_options(ImeHandle *handle, unsigned int shuangpin_scheme,
+                                   unsigned int fuzzy_flags);
 typedef struct ImeSpeechHandle ImeSpeechHandle;
 typedef struct ImeHandwritingHandle ImeHandwritingHandle;
 
