@@ -11,6 +11,11 @@ on:
         description: 'Release tag to build and publish (defaults to v<release/version.json>)'
         required: false
         type: string
+      platforms:
+        description: 'Platforms to build: all, or comma-separated subset of android,windows,linux,macos'
+        required: false
+        default: 'all'
+        type: string
 
 permissions:
   contents: read
@@ -25,12 +30,17 @@ jobs:
     timeout-minutes: 10
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      run_android: ${{ steps.meta.outputs.run_android }}
+      run_windows: ${{ steps.meta.outputs.run_windows }}
+      run_linux: ${{ steps.meta.outputs.run_linux }}
+      run_macos: ${{ steps.meta.outputs.run_macos }}
     steps:
       - uses: actions/checkout@v4
       - name: Resolve release tag and run release contract checks
         id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
@@ -48,11 +58,21 @@ jobs:
             echo "Invalid release tag: $tag" >&2
             exit 2
           fi
-          echo "Resolved release tag: $tag"
+          platforms="${INPUT_PLATFORMS:-all}"
+          platforms="$(echo "$platforms" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
+          for p in android windows linux macos; do
+            if [[ "$platforms" == "all" || ",$platforms," == *",$p,"* ]]; then
+              echo "run_${p}=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run_${p}=false" >> "$GITHUB_OUTPUT"
+            fi
+          done
+          echo "Resolved release tag: $tag (platforms: $platforms)"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   android:
     needs: prepare
+    if: needs.prepare.outputs.run_android == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -91,6 +111,7 @@ jobs:
 
   windows:
     needs: prepare
+    if: needs.prepare.outputs.run_windows == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -130,10 +151,10 @@ jobs:
             bash -euxo pipefail -c '
               apt-get update
               DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                build-essential \
                 g++-mingw-w64-x86-64-posix \
                 g++-mingw-w64-i686-posix \
                 cmake \
-                make \
                 ninja-build \
                 python3 \
                 git \
@@ -151,6 +172,7 @@ jobs:
 
   linux:
     needs: prepare
+    if: needs.prepare.outputs.run_linux == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -195,6 +217,7 @@ jobs:
 
   macos:
     needs: prepare
+    if: needs.prepare.outputs.run_macos == 'true'
     runs-on: macos-latest
     timeout-minutes: 45
     env:
@@ -238,18 +261,34 @@ jobs:
       MACOS_RESULT: ${{ needs.macos.result }}
     steps:
       - uses: actions/checkout@v4
-      - name: Download built release artifacts
+      - name: Download newly built release artifacts
         uses: actions/download-artifact@v4
         with:
           pattern: release-*
-          path: release-assets
+          path: new-assets
           merge-multiple: true
-      - name: Generate SHA256SUMS and BUILDINFO.txt
+      - name: Generate SHA256SUMS, BUILDINFO.txt, and publish release
         run: |
           set -euo pipefail
-          ls -la release-assets
+          mkdir -p all-assets
+          cp new-assets/* all-assets/
+
+          release_exists=false
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            release_exists=true
+            mkdir -p existing-assets
+            gh release download "$RELEASE_TAG" --pattern 'zhimo-*' --dir existing-assets || true
+            for f in existing-assets/zhimo-*; do
+              [[ -f "$f" ]] || continue
+              base="$(basename "$f")"
+              if [[ ! -f "all-assets/$base" ]]; then
+                cp "$f" "all-assets/$base"
+              fi
+            done
+          fi
+
           (
-            cd release-assets
+            cd all-assets
             shopt -s nullglob
             files=(zhimo-*)
             if [[ ${#files[@]} -eq 0 ]]; then
@@ -258,7 +297,8 @@ jobs:
             fi
             sha256sum -- "${files[@]}" | sort -k2 > SHA256SUMS
           )
-          cat > release-assets/BUILDINFO.txt <<EOF
+
+          cat > all-assets/BUILDINFO.txt <<EOF
           tag=${RELEASE_TAG}
           commit=${GITHUB_SHA}
           ref=${GITHUB_REF}
@@ -268,12 +308,12 @@ jobs:
           windows=${WINDOWS_RESULT}
           linux=${LINUX_RESULT}
           macos=${MACOS_RESULT}
+          assets=$(cd all-assets && ls -1 zhimo-* | tr '\n' ',' | sed 's/,$//')
           EOF
-          cat release-assets/BUILDINFO.txt
-          cat release-assets/SHA256SUMS
-      - name: Create or update GitHub Release
-        run: |
-          set -euo pipefail
+
+          cat all-assets/BUILDINFO.txt
+          cat all-assets/SHA256SUMS
+
           notes_file=""
           if [[ "$RELEASE_TAG" == *preview.* ]]; then
             candidate="release/preview-${RELEASE_TAG#*preview.}.md"
@@ -299,13 +339,13 @@ jobs:
             prerelease_args+=(--prerelease)
           fi
 
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+          if [[ "$release_exists" == "true" ]]; then
             gh release edit "$RELEASE_TAG" \
               --title "Zhimo 知墨 ${RELEASE_TAG}" \
               --notes-file "$notes_file"
-            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+            gh release upload "$RELEASE_TAG" new-assets/* all-assets/SHA256SUMS all-assets/BUILDINFO.txt --clobber
           else
-            gh release create "$RELEASE_TAG" release-assets/* \
+            gh release create "$RELEASE_TAG" all-assets/* \
               --title "Zhimo 知墨 ${RELEASE_TAG}" \
               --notes-file "$notes_file" \
               "${prerelease_args[@]}"
