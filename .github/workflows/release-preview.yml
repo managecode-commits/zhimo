@@ -1,0 +1,273 @@
+# Copyright © 2026 立方田 <managecode@gmail.com>
+name: Release preview packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (defaults to v<release/version.json>)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-preview-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve release tag and run release contract checks
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 tools/test-release-contract.py
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            tag="$REF_NAME"
+          elif [[ -n "$INPUT_TAG" ]]; then
+            tag="$INPUT_TAG"
+          else
+            ver="$(python3 -c 'import json; print(json.load(open("release/version.json"))["version"])')"
+            tag="v${ver}"
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid release tag: $tag" >&2
+            exit 2
+          fi
+          echo "Resolved release tag: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  android:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: 2
+      ZHIMO_ANDROID_RIME_JOBS: 2
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK components
+        run: sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked --version 4.1.2
+      - name: Build and verify Android Rime APK
+        run: bash tools/verify-android-rime-beta.sh
+      - name: Stage release APK
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp platform/android-ime/app/build/outputs/apk/debug/app-debug-rime.apk \
+            "dist/zhimo-${RELEASE_TAG}-android-debug.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist/zhimo-${{ needs.prepare.outputs.tag }}-android-debug.apk
+          if-no-files-found: error
+
+  windows:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: 2
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: x86_64-pc-windows-gnu,i686-pc-windows-gnu
+      - name: Install MinGW-w64 toolchains and CMake
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++-mingw-w64-x86-64-posix \
+            g++-mingw-w64-i686-posix \
+            cmake \
+            ninja-build
+      - name: Prepare offline speech source and models
+        run: bash tools/prepare-offline-speech.sh
+      - name: Build dual-arch Windows TSF ZIP
+        env:
+          MINGW_X64_ROOT: /
+          MINGW_X86_ROOT: /
+        run: bash tools/build-windows-dual.sh "target/packages/zhimo-${RELEASE_TAG}-windows"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: target/packages/zhimo-${{ needs.prepare.outputs.tag }}-windows.zip
+          if-no-files-found: error
+
+  linux:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [ubuntu2404, debian12]
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Fetch locked Rust crates and offline speech assets
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          bash tools/prepare-offline-speech.sh
+      - name: Build Linux DEB packages inside ${{ matrix.distro }} container
+        run: bash tools/build-linux-deb.sh "${{ matrix.distro }}"
+      - name: Archive DEB packages
+        run: |
+          set -euo pipefail
+          pkg_dir="$(ls -d target/zhimo-${{ matrix.distro }}.*/packages | head -n 1)"
+          test -d "$pkg_dir"
+          mkdir -p dist
+          tar -czf "dist/zhimo-${RELEASE_TAG}-${{ matrix.distro }}-amd64.tar.gz" -C "$pkg_dir" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.distro }}
+          path: dist/zhimo-${{ needs.prepare.outputs.tag }}-${{ matrix.distro }}-amd64.tar.gz
+          if-no-files-found: error
+
+  macos:
+    needs: prepare
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Verify macOS bundle contract
+        run: python3 tools/test-macos-contract.py
+      - name: Prepare offline speech source and models
+        run: bash tools/prepare-offline-speech.sh
+      - name: Build macOS Universal ZIP
+        run: bash tools/build-macos.sh "target/packages/zhimo-${RELEASE_TAG}-macos-universal"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: target/packages/zhimo-${{ needs.prepare.outputs.tag }}-macos-universal.zip
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, android, windows, linux, macos]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.android.result == 'success' ||
+       needs.windows.result == 'success' ||
+       needs.linux.result == 'success' ||
+       needs.macos.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+      ANDROID_RESULT: ${{ needs.android.result }}
+      WINDOWS_RESULT: ${{ needs.windows.result }}
+      LINUX_RESULT: ${{ needs.linux.result }}
+      MACOS_RESULT: ${{ needs.macos.result }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download built release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS and BUILDINFO.txt
+        run: |
+          set -euo pipefail
+          ls -la release-assets
+          (
+            cd release-assets
+            shopt -s nullglob
+            files=(zhimo-*)
+            if [[ ${#files[@]} -eq 0 ]]; then
+              echo "No release asset files found to publish." >&2
+              exit 2
+            fi
+            sha256sum -- "${files[@]}" | sort -k2 > SHA256SUMS
+          )
+          cat > release-assets/BUILDINFO.txt <<EOF
+          tag=${RELEASE_TAG}
+          commit=${GITHUB_SHA}
+          ref=${GITHUB_REF}
+          workflow_run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          built_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          android=${ANDROID_RESULT}
+          windows=${WINDOWS_RESULT}
+          linux=${LINUX_RESULT}
+          macos=${MACOS_RESULT}
+          EOF
+          cat release-assets/BUILDINFO.txt
+          cat release-assets/SHA256SUMS
+      - name: Create or update GitHub Release
+        run: |
+          set -euo pipefail
+          notes_file=""
+          if [[ "$RELEASE_TAG" == *preview.* ]]; then
+            candidate="release/preview-${RELEASE_TAG#*preview.}.md"
+            if [[ -f "$candidate" ]]; then
+              notes_file="$candidate"
+            fi
+          fi
+          if [[ -z "$notes_file" && -f "release/${RELEASE_TAG}.md" ]]; then
+            notes_file="release/${RELEASE_TAG}.md"
+          fi
+          if [[ -z "$notes_file" ]]; then
+            notes_file="$(mktemp)"
+            cat > "$notes_file" <<EOF
+          # Zhimo 知墨 ${RELEASE_TAG}
+
+          Automated preview build from commit \`${GITHUB_SHA}\`.
+          See \`BUILDINFO.txt\` and \`SHA256SUMS\` in release assets.
+          EOF
+          fi
+
+          prerelease_args=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            prerelease_args+=(--prerelease)
+          fi
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --title "Zhimo 知墨 ${RELEASE_TAG}" \
+              --notes-file "$notes_file"
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          else
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --title "Zhimo 知墨 ${RELEASE_TAG}" \
+              --notes-file "$notes_file" \
+              "${prerelease_args[@]}"
+          fi

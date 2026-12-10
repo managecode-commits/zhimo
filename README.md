@@ -11,28 +11,23 @@ Zhimo 是一个开源、离线优先的输入法项目。你可以用拼音打�
 **当前为开发预览版，不是稳定正式版。** Android、Windows、Ubuntu、Debian 和 macOS 提供测试包；
 iOS 仍是原型。各平台功能与完成度不完全相同，macOS 尚未完成 IMK 实机兼容验收。
 
-[下载安装包](https://github.com/managecode-commits/zhimo/releases/tag/v0.1.1-preview.20260930.1) ·
+[下载安装包](https://github.com/managecode-commits/zhimo/releases/tag/v0.1.1-preview.20261210.1) ·
 [构建与安装手册](docs/构建与验收.md) ·
 [图文介绍](docs/promotion/知墨输入法图文宣传稿.md) ·
 [反馈问题](https://github.com/managecode-commits/zhimo/issues) ·
 [参与贡献](CONTRIBUTING.md)
 
-## 最新预览 · 2026-09-30
+## 最新预览 · 2026-12-10
 
-[`v0.1.1-preview.20260930.1`](https://github.com/managecode-commits/zhimo/releases/tag/v0.1.1-preview.20260930.1)
-提供新版 Android APK（版本码 7）；桌面安装包继续使用 `20260921.1`，本轮未重新编译桌面端。
+[`v0.1.1-preview.20261210.1`](https://github.com/managecode-commits/zhimo/releases/tag/v0.1.1-preview.20261210.1)
+由 GitHub Actions 自动编译全平台预览包（Android 版本码 8、Windows 双架构 ZIP、Ubuntu 24.04 / Debian 12 DEB、macOS Universal ZIP）：
 
-- **统一学习**：默认九键和 26 键共用本地个人词库，逐字组出的新词可跨布局复用，并参与较长输入的词典组句。旧 Rime 历史数据保留，但不自动迁移；设置中可恢复兼容模式。
-- **个人词库**：工具菜单可查看学习记录，长按候选可降权、删除学习记录；支持撤销上次学习，不改变输入框文字。详见[使用与限制](docs/连拼学习与个人词库.md)。
-
-- **默认安静**：按键声音和振动默认关闭，可在设置中开启；升级保留已保存的用户选择。
-- **词库补充**：新增维护舵机、企业／品牌、APP／服务与网络用语共 208 条，同步核心词库和 Rime。
-
-- **快速输入**：后台串行处理查询、复用候选和预览控件，减少主线程开销；按键圆角缩小至 5dp。
-- **九键连拼**：新增有界词典组句和后续候选翻页，回车/完成键选择汉字，不提交内部数字编码。
-- **桌面大写**：Caps Lock 临时英文直输，关闭后恢复基础模式；Shift＋字母交给系统，状态显示同步更新。
-- **离线语音**：Android 仅内置流式模型，不含 Whisper；按住空格录音、松开结束，最终结果直接上屏。APK 约 329 MiB。
-- **发布范围**：本轮 Android 变更与限制见[发布说明](release/preview-20260930.1.md)；桌面构建和验证见[上一版说明](release/preview-20260921.1.md)。
+- **中文组句与核心修复**：修复自研组句权重归一化（`woshizhongguoren`→“我是中国人”）与单字母 `n`/`m` 污染；修复退格清空缺少 `CloseComposition`、选词重复检索与显式反馈未异步持久化等缺陷。
+- **混排、英文与快捷展开**：新增 140+ 中英/品牌混排词条（`iPhone`/`Wi-Fi`/`B站`/`A股` 等）与高频日常/技术英文词典；支持 `rq`/`sj`/`xq` 离线动态日期时间及自定义短语。
+- **双拼与模糊音**：内置小鹤、自然码、微软双拼与 11 组可配置模糊音，支持在 Android 设置中切换。
+- **桌面端升级**：新增中文全角标点开关（`Ctrl+.`）、交替中引号、数字后智能半角小数点（`3.14`）、`-`/`=` 翻页及单击 `Shift` 切中英；修复 IBus 分页点击、Windows TSF 本地分页与 macOS 组合态标点问题。
+- **Android 升级**：标准三态 `⇧`（单次大写/锁定大写）、中文态长按中文标点、九键长按数字、成对符号光标居中、顶栏剪贴板粘贴入口，以及空闲态按键零 JNI 往返优化。
+- **发布说明**：完整变更与限制见[本版说明](release/preview-20261210.1.md)。
 
 ## 主要功能
 
@@ -57,16 +52,16 @@ Android 流式语音的交互、构建和验收见[手机端语音说明](docs/A
 
 ## 下载与平台状态
 
-Android 当前预览：[`v0.1.1-preview.20260930.1`](https://github.com/managecode-commits/zhimo/releases/tag/v0.1.1-preview.20260930.1)；桌面当前预览：[`v0.1.1-preview.20260921.1`](https://github.com/managecode-commits/zhimo/releases/tag/v0.1.1-preview.20260921.1)。
+全平台当前预览：[`v0.1.1-preview.20261210.1`](https://github.com/managecode-commits/zhimo/releases/tag/v0.1.1-preview.20261210.1)。
 安装包、`SHA256SUMS` 和构建检查摘要均在发布页。校验和用于检查文件完整性，不等同于发布者数字签名。
 
 | 平台 | 安装包与范围 | 验证情况与限制 |
 |---|---|---|
-| Android 8.0+ | [下载 APK](https://github.com/managecode-commits/zhimo/releases/download/v0.1.1-preview.20260930.1/zhimo-v0.1.1-preview.20260930.1-android-debug.apk)，约 329 MiB；arm64-v8a / armeabi-v7a / x86_64；内置 Rime、手写与流式语音模型 | 调试签名；通过 28 项单元测试及 13 项模拟器运行时与按键 UI 测试，详见附件 BUILDINFO；真实手机中文口语、延迟与发热仍需验收 |
-| Windows 64 位系统 | [下载 ZIP](https://github.com/managecode-commits/zhimo/releases/download/v0.1.1-preview.20260921.1/zhimo-v0.1.1-preview.20260921.1-windows.zip)，约 96 MiB；包含 x64 / x86 TSF 组件、模式状态栏、手写与语音面板 | 未代码签名；MinGW 双架构与依赖检查、Windows CI 的 MSVC 编译和 TSF 探针通过；发行 ZIP 在 EmEditor 等宿主仍需实机测试 |
-| Ubuntu 24.04 amd64 | [下载 DEB 压缩包](https://github.com/managecode-commits/zhimo/releases/download/v0.1.1-preview.20260921.1/zhimo-v0.1.1-preview.20260921.1-ubuntu2404-amd64.tar.gz)，约 72 MiB；提供 IBus / Fcitx5 接入 | 目标容器构建、安装／卸载和 Rime 回归通过；真实桌面、Wayland 与麦克风仍需验收 |
-| Debian 12 amd64 | [下载 DEB 压缩包](https://github.com/managecode-commits/zhimo/releases/download/v0.1.1-preview.20260921.1/zhimo-v0.1.1-preview.20260921.1-debian12-amd64.tar.gz)，约 69 MiB；提供 IBus / Fcitx5 接入 | 目标容器构建、安装／卸载和 Rime 回归通过；真实桌面、Wayland 与麦克风仍需验收 |
-| macOS 12.0+ | [下载 Universal ZIP](https://github.com/managecode-commits/zhimo/releases/download/v0.1.1-preview.20260921.1/zhimo-v0.1.1-preview.20260921.1-macos-universal.zip)；Apple Silicon / Intel，内置手写与 Whisper | GitHub Mac runner 编译、Swift/C ABI 选词探针和 ad-hoc 签名校验通过；无 Developer ID 签名、未公证，IMK 宿主与麦克风需实机验收 |
+| Android 8.0+ | [下载 APK](https://github.com/managecode-commits/zhimo/releases/download/v0.1.1-preview.20261210.1/zhimo-v0.1.1-preview.20261210.1-android-debug.apk)；arm64-v8a / armeabi-v7a / x86_64；内置 Rime、手写与流式语音模型 | 调试签名；GitHub Actions 自动构建、单元测试与 Lint 校验；真实手机口语、延迟与发热仍需验收 |
+| Windows 64 位系统 | [下载 ZIP](https://github.com/managecode-commits/zhimo/releases/download/v0.1.1-preview.20261210.1/zhimo-v0.1.1-preview.20261210.1-windows.zip)；包含 x64 / x86 TSF 组件、模式状态栏、手写与语音面板 | 未代码签名；MinGW 双架构与依赖审计、Windows CI 的 MSVC 编译和 TSF 探针通过；真实宿主仍需实机测试 |
+| Ubuntu 24.04 amd64 | [下载 DEB 压缩包](https://github.com/managecode-commits/zhimo/releases/download/v0.1.1-preview.20261210.1/zhimo-v0.1.1-preview.20261210.1-ubuntu2404-amd64.tar.gz)；提供 IBus / Fcitx5 接入 | 目标容器构建、安装／卸载和 Rime 回归通过；真实桌面、Wayland 与麦克风仍需验收 |
+| Debian 12 amd64 | [下载 DEB 压缩包](https://github.com/managecode-commits/zhimo/releases/download/v0.1.1-preview.20261210.1/zhimo-v0.1.1-preview.20261210.1-debian12-amd64.tar.gz)；提供 IBus / Fcitx5 接入 | 目标容器构建、安装／卸载和 Rime 回归通过；真实桌面、Wayland 与麦克风仍需验收 |
+| macOS 12.0+ | [下载 Universal ZIP](https://github.com/managecode-commits/zhimo/releases/download/v0.1.1-preview.20261210.1/zhimo-v0.1.1-preview.20261210.1-macos-universal.zip)；Apple Silicon / Intel，内置手写与 Whisper | GitHub Mac runner 编译、Swift/C ABI 探针和 ad-hoc 签名校验；无 Developer ID 签名、未公证，需实机验收 |
 | iOS / iPadOS | 容器与键盘扩展原型源码 | 尚无完整可安装产品 |
 
 安装提示：
