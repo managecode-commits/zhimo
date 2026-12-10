@@ -69,6 +69,8 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
       - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
       - name: Install Android SDK components
         run: sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
       - name: Install cargo-ndk
@@ -99,22 +101,48 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
           targets: x86_64-pc-windows-gnu,i686-pc-windows-gnu
-      - name: Install MinGW-w64 toolchains and CMake
+      - name: Fetch locked Rust crates and offline speech assets
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            g++-mingw-w64-x86-64-posix \
-            g++-mingw-w64-i686-posix \
-            cmake \
-            ninja-build
-      - name: Prepare offline speech source and models
-        run: bash tools/prepare-offline-speech.sh
-      - name: Build dual-arch Windows TSF ZIP
-        env:
-          MINGW_X64_ROOT: /
-          MINGW_X86_ROOT: /
-        run: bash tools/build-windows-dual.sh "target/packages/zhimo-${RELEASE_TAG}-windows"
+          cargo fetch --locked
+          bash tools/prepare-offline-speech.sh
+      - name: Build dual-arch Windows TSF ZIP in Debian Trixie (MinGW-w64 12+)
+        run: |
+          set -euo pipefail
+          rustup_home="$(rustup show home)"
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          rustup_bin_dir="$(dirname "$(command -v rustup)")"
+          docker run --rm \
+            -v "$PWD:/src" \
+            -v "$rustup_home:/rustup" \
+            -v "$cargo_home:/cargo" \
+            -v "$rustup_bin_dir:/rustup-bin:ro" \
+            -e RUSTUP_HOME=/rustup \
+            -e CARGO_HOME=/cargo \
+            -e MINGW_X64_ROOT=/ \
+            -e MINGW_X86_ROOT=/ \
+            -e CARGO_BUILD_JOBS=2 \
+            -e RELEASE_TAG="$RELEASE_TAG" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -w /src \
+            debian:trixie \
+            bash -euxo pipefail -c '
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                g++-mingw-w64-x86-64-posix \
+                g++-mingw-w64-i686-posix \
+                cmake \
+                make \
+                ninja-build \
+                python3 \
+                git \
+                ca-certificates
+              export PATH="/rustup-bin:/cargo/bin:$PATH"
+              git config --global --add safe.directory /src
+              bash tools/build-windows-dual.sh "target/packages/zhimo-${RELEASE_TAG}-windows"
+              chown -R "${HOST_UID}:${HOST_GID}" target/packages
+            '
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows
@@ -147,7 +175,18 @@ jobs:
           pkg_dir="$(ls -d target/zhimo-${{ matrix.distro }}.*/packages | head -n 1)"
           test -d "$pkg_dir"
           mkdir -p dist
-          tar -czf "dist/zhimo-${RELEASE_TAG}-${{ matrix.distro }}-amd64.tar.gz" -C "$pkg_dir" .
+          out_tar="$PWD/dist/zhimo-${RELEASE_TAG}-${{ matrix.distro }}-amd64.tar.gz"
+          (
+            cd "$pkg_dir"
+            shopt -s nullglob
+            files=(*.deb BUILD-INFO.json)
+            if [[ ${#files[@]} -eq 0 ]]; then
+              echo "No DEB packages found in $pkg_dir" >&2
+              exit 2
+            fi
+            tar -czf "$out_tar" -- "${files[@]}"
+          )
+          tar -tzf "$out_tar"
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux-${{ matrix.distro }}
